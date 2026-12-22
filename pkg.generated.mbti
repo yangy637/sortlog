@@ -1,0 +1,53 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "yangy637/sortlog"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn add_line(Report, String) -> Unit
+
+pub fn analyze(Array[String]) -> Report
+
+pub fn classify(String) -> Reason
+
+pub fn empty_report() -> Report
+
+pub fn failures(Report) -> Int32
+
+pub fn reason_label(Reason) -> String
+
+pub fn render(Report) -> String
+
+pub fn success_rate(Report) -> String
+
+pub fn top_reason(Report) -> Reason?
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum Reason {
+  BarcodeDamaged
+  BadOrientation
+  ScannerDirty
+  NoRead
+  Unknown
+}
+
+#derive(@debug.Debug)
+pub(all) struct Report {
+  mut total : Int32
+  mut ok : Int32
+  mut barcode_damaged : Int32
+  mut bad_orientation : Int32
+  mut scanner_dirty : Int32
+  mut no_read : Int32
+  mut unknown : Int32
+  mut malformed : Int32
+}
+
+// Type aliases
+
+// Traits
