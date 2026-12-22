@@ -1,0 +1,5 @@
+import {
+  "yangy637/sortlog",
+}
+
+pkgtype(kind: "executable")
