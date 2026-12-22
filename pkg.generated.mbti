@@ -14,7 +14,11 @@ pub fn classify(String) -> Reason
 
 pub fn empty_report() -> Report
 
+pub fn failure_rate(Report) -> String
+
 pub fn failures(Report) -> Int32
+
+pub fn needs_attention(Report, Int32) -> Bool
 
 pub fn reason_label(Reason) -> String
 

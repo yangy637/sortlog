@@ -210,3 +210,27 @@ pub fn render(report : Report) -> String {
   }
   text
 }
+
+///|
+/// Scan failure rate as a percentage with one decimal, e.g. "3.5%".
+/// Returns "n/a" when there were no well-formed scan events.
+pub fn failure_rate(report : Report) -> String {
+  let scanned = report.ok + failures(report)
+  if scanned == 0 {
+    return "n/a"
+  }
+  let tenths = (failures(report) * 1000 + scanned / 2) / scanned
+  "\{tenths / 10}.\{tenths % 10}%"
+}
+
+///|
+/// Whether the failure rate exceeds a threshold given in tenths of a
+/// percent (50 means 5.0%). False when there were no scan events, so an
+/// empty shift never raises a false alarm.
+pub fn needs_attention(report : Report, threshold_tenths : Int32) -> Bool {
+  let scanned = report.ok + failures(report)
+  if scanned == 0 {
+    return false
+  }
+  failures(report) * 1000 > threshold_tenths * scanned
+}

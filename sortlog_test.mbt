@@ -70,3 +70,14 @@ test "render report" {
   assert_true(text.contains("成功率: 50.0%"))
   assert_true(text.contains("主要失败原因: 条码破损"))
 }
+
+///|
+test "failure rate and attention threshold" {
+  let report = @sortlog.analyze(["OK 1", "OK 2", "OK 3", "ERR E02 4"])
+  @test.assert_eq(@sortlog.failure_rate(report), "25.0%")
+  @test.assert_eq(@sortlog.failure_rate(@sortlog.empty_report()), "n/a")
+  // 25.0% failure exceeds a 5.0% threshold but not a 25.0% one.
+  assert_true(@sortlog.needs_attention(report, 50))
+  assert_true(!@sortlog.needs_attention(report, 250))
+  assert_true(!@sortlog.needs_attention(@sortlog.empty_report(), 0))
+}
