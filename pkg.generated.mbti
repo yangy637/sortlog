@@ -10,7 +10,25 @@ pub fn add_line(Report, String) -> Unit
 
 pub fn analyze(Array[String]) -> Report
 
+pub fn analyze_load(Array[Event]) -> LoadBalance
+
+pub fn check_ean13(String) -> BarcodeStatus
+
 pub fn classify(String) -> Reason
+
+pub fn compare_rates(Int32, Int32, Int32, Int32) -> RateComparison
+
+pub fn data_quality(ParseResult) -> DataQuality
+
+pub fn default_config() -> DiagnoseConfig
+
+pub fn detect_drift(Array[WindowStat], Double, Double, Double, Double) -> DriftAlert
+
+pub fn diagnose(Array[Event], DiagnoseConfig) -> Diagnosis
+
+pub fn diagnose_root_causes(Array[Event]) -> Array[Hypothesis]
+
+pub fn ean13_check_digit(String) -> Int32?
 
 pub fn empty_report() -> Report
 
@@ -18,19 +36,170 @@ pub fn failure_rate(Report) -> String
 
 pub fn failures(Report) -> Int32
 
+pub fn find_repeat_parcels(Array[Event], Int32, Int32) -> Array[RepeatParcel]
+
+pub fn forecast_trend(Array[WindowStat], Double) -> TrendForecast
+
 pub fn needs_attention(Report, Int32) -> Bool
+
+pub fn new_stream_diagnoser(DiagnoseConfig) -> StreamDiagnoser
+
+pub fn parse_event(String) -> Event?
+
+pub fn parse_events(Array[String]) -> ParseResult
 
 pub fn reason_label(Reason) -> String
 
 pub fn render(Report) -> String
 
+pub fn render_diagnosis(Diagnosis) -> String
+
+pub fn render_diagnosis_json(Diagnosis) -> String
+
+pub fn render_diagnosis_markdown(Diagnosis) -> String
+
+pub fn render_window_chart(Array[WindowStat]) -> String
+
+pub fn root_cause_code(RootCause) -> String
+
+pub fn root_cause_label(RootCause) -> String
+
 pub fn success_rate(Report) -> String
 
 pub fn top_reason(Report) -> Reason?
 
+pub fn wilson_interval(Int32, Int32, Double) -> ConfidenceInterval
+
+pub fn window_rates(Array[Event], Int32) -> Array[WindowStat]
+
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum AlertLevel {
+  Normal
+  Warning
+  Critical
+}
+
+pub struct BarcodeStat {
+  barcode : String
+  mut scans : Int32
+  mut failures : Int32
+  mut first_failure_ts : Int32
+  mut last_failure_ts : Int32
+  mut min_failure_gap : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum BarcodeStatus {
+  ValidEan13
+  BadCheckDigit
+  BadFormat
+  NotEan13
+}
+
+#derive(@debug.Debug)
+pub(all) struct ConfidenceInterval {
+  low : Double
+  high : Double
+  center : Double
+}
+
+#derive(@debug.Debug)
+pub(all) struct DataQuality {
+  malformed_rate : Double
+  out_of_order_rate : Double
+  duplicate_rate : Double
+}
+
+#derive(@debug.Debug)
+pub(all) struct DiagnoseConfig {
+  window_secs : Int32
+  repeat_min_failures : Int32
+  repeat_window_secs : Int32
+  baseline_rate : Double
+  cusum_allowance : Double
+  cusum_threshold : Double
+  ewma_alpha : Double
+  alert_rate : Double
+  max_tracked_barcodes : Int32
+}
+
+#derive(@debug.Debug)
+pub(all) struct Diagnosis {
+  total : Int32
+  failures : Int32
+  malformed : Int32
+  failure_rate : Double
+  ci : ConfidenceInterval
+  invalid_barcode_failures : Int32
+  repeats : Array[RepeatParcel]
+  windows : Array[WindowStat]
+  drift : DriftAlert
+  hypotheses : Array[Hypothesis]
+  load : LoadBalance
+  trend : TrendForecast
+  tracked_barcodes : Int32
+}
+
+#derive(@debug.Debug)
+pub(all) struct DriftAlert {
+  level : AlertLevel
+  triggered : Bool
+  window_index : Int32
+  ewma : Double
+  cusum : Double
+  baseline : Double
+  peak_rate : Double
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Event {
+  ts : Int32
+  device : String
+  barcode : String
+  ok : Bool
+  reason : Reason?
+}
+
+#derive(@debug.Debug)
+pub(all) struct Hypothesis {
+  cause : RootCause
+  score : Double
+  evidence : String
+  action : String
+}
+
+#derive(@debug.Debug)
+pub(all) struct LoadBalance {
+  device_count : Int32
+  entropy : Double
+  normalized_entropy : Double
+  gini : Double
+  max_device : String
+  max_share : Double
+  overloaded : Bool
+  advice : String
+}
+
+#derive(@debug.Debug)
+pub(all) struct ParseResult {
+  events : Array[Event]
+  malformed : Int32
+  total_lines : Int32
+  out_of_order : Int32
+  duplicate_lines : Int32
+}
+
+#derive(@debug.Debug)
+pub(all) struct RateComparison {
+  rate_a : Double
+  rate_b : Double
+  z : Double
+  significant : Bool
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) enum Reason {
   BarcodeDamaged
@@ -38,6 +207,15 @@ pub(all) enum Reason {
   ScannerDirty
   NoRead
   Unknown
+}
+
+#derive(@debug.Debug)
+pub(all) struct RepeatParcel {
+  barcode : String
+  failures : Int32
+  scans : Int32
+  first_failure_ts : Int32
+  last_failure_ts : Int32
 }
 
 #derive(@debug.Debug)
@@ -50,6 +228,57 @@ pub(all) struct Report {
   mut no_read : Int32
   mut unknown : Int32
   mut malformed : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum RootCause {
+  SingleDeviceFault
+  LabelBatchProblem
+  OrientationProblem
+  SystemicProblem
+}
+
+pub struct StreamDiagnoser {
+  config : DiagnoseConfig
+  mut total : Int32
+  mut failures : Int32
+  mut malformed : Int32
+  mut barcode_damaged : Int32
+  mut bad_orientation : Int32
+  mut scanner_dirty : Int32
+  mut no_read : Int32
+  mut unknown : Int32
+  mut invalid_barcode_failures : Int32
+  device_names : Array[String]
+  device_totals : Array[Int32]
+  device_failures : Array[Int32]
+  mut window_origin : Int32
+  window_totals : Array[Int32]
+  window_failures : Array[Int32]
+  barcode_stats : Array[BarcodeStat]
+  barcode_buckets : Array[Array[Int32]]
+}
+pub fn StreamDiagnoser::feed_event(Self, Event) -> Unit
+pub fn StreamDiagnoser::feed_line(Self, String) -> Bool
+pub fn StreamDiagnoser::finish(Self) -> Diagnosis
+pub fn StreamDiagnoser::tracked_barcodes(Self) -> Int32
+
+#derive(@debug.Debug)
+pub(all) struct TrendForecast {
+  slope : Double
+  intercept : Double
+  r_squared : Double
+  will_cross : Bool
+  windows_to_threshold : Double?
+}
+
+#derive(@debug.Debug)
+pub(all) struct WindowStat {
+  index : Int32
+  start_ts : Int32
+  total : Int32
+  failures : Int32
+  rate : Double
 }
 
 // Type aliases

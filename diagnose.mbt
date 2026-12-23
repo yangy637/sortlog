@@ -1,0 +1,1733 @@
+///|
+/// sortlog diagnosis engine.
+///
+/// The legacy API in `sortlog.mbt` counts failures by reason. This file
+/// turns the same scan events into a *diagnosis*: which parcels keep
+/// failing and should be quarantined, whether a scanner is gradually
+/// degrading (EWMA + one-sided CUSUM over time windows), which root
+/// cause best explains the evidence, how uncertain the failure rate is
+/// (Wilson interval / two-proportion z-test), where the trend is heading
+/// (least-squares forecast), and whether load is balanced across
+/// devices/chutes (entropy + Gini).
+///
+/// Supported line formats (one event per line):
+///   legacy:   `OK <barcode>` / `ERR <code> <barcode>`
+///   extended: `@<ts-seconds> <device> OK <barcode>`
+///             `@<ts-seconds> <device> ERR <code> <barcode>`
+///   CSV:      `<ts>,<device>,OK,,<barcode>` /
+///             `<ts>,<device>,ERR,<code>,<barcode>`
+///   JSONL:    `{"ts":123,"device":"SCAN-01","status":"ERR",`
+///             `"code":"E03","barcode":"690..."}` (flat object, no escapes)
+///
+/// `<device>` is a scanner or chute id. Legacy lines get ts = -1 and
+/// device = "" (unknown); they still count everywhere except the
+/// time-window algorithms, which need real timestamps.
+
+///|
+/// One scan event.
+#derive(Eq, Debug)
+pub(all) struct Event {
+  ts : Int32
+  device : String
+  barcode : String
+  ok : Bool
+  reason : Reason?
+}
+
+///|
+/// Result of parsing a batch of lines. Malformed lines are counted, not
+/// dropped silently; `out_of_order` counts timed events whose timestamp
+/// is earlier than the previous timed event, `duplicate_lines` counts
+/// exact repeats of an earlier non-blank line.
+#derive(Debug)
+pub(all) struct ParseResult {
+  events : Array[Event]
+  malformed : Int32
+  total_lines : Int32
+  out_of_order : Int32
+  duplicate_lines : Int32
+}
+
+///|
+/// Data-quality rates in [0, 1] derived from a `ParseResult`.
+#derive(Debug)
+pub(all) struct DataQuality {
+  malformed_rate : Double
+  out_of_order_rate : Double
+  duplicate_rate : Double
+}
+
+// ---------- small numeric helpers ----------
+
+///|
+fn clamp01(x : Double) -> Double {
+  if x < 0.0 {
+    0.0
+  } else if x > 1.0 {
+    1.0
+  } else {
+    x
+  }
+}
+
+///|
+fn dabs(x : Double) -> Double {
+  if x < 0.0 {
+    -x
+  } else {
+    x
+  }
+}
+
+///|
+fn dmin(a : Double, b : Double) -> Double {
+  if a < b {
+    a
+  } else {
+    b
+  }
+}
+
+///|
+fn dmax(a : Double, b : Double) -> Double {
+  if a > b {
+    a
+  } else {
+    b
+  }
+}
+
+///|
+/// Format a ratio as a percentage with one decimal, e.g. 0.123 -> "12.3%".
+fn pct(x : Double) -> String {
+  let tenths = (x * 1000.0 + 0.5).to_int()
+  "\{tenths / 10}.\{tenths % 10}%"
+}
+
+///|
+/// Format a Double with two decimals, e.g. 1.234 -> "1.23", -0.5 -> "-0.50".
+fn num2(x : Double) -> String {
+  let sign = if x < 0.0 { "-" } else { "" }
+  let hundredths = (dabs(x) * 100.0 + 0.5).to_int()
+  let frac = hundredths % 100
+  let frac_text = if frac < 10 { "0\{frac}" } else { "\{frac}" }
+  "\{sign}\{hundredths / 100}.\{frac_text}"
+}
+
+///|
+fn digit_value(c : Char) -> Int32 {
+  match c {
+    '0' => 0
+    '1' => 1
+    '2' => 2
+    '3' => 3
+    '4' => 4
+    '5' => 5
+    '6' => 6
+    '7' => 7
+    '8' => 8
+    '9' => 9
+    _ => -1
+  }
+}
+
+///|
+/// Parse a non-negative integer; None on empty/non-digit input.
+fn parse_uint(text : String) -> Int32? {
+  if text.length() == 0 {
+    return None
+  }
+  let mut value = 0
+  for c in text {
+    let d = digit_value(c)
+    if d < 0 {
+      return None
+    }
+    value = value * 10 + d
+  }
+  Some(value)
+}
+
+///|
+/// djb2 string hash, bucketed. Keeps duplicate-line detection and the
+/// per-barcode table near O(1) instead of O(n) scans per event.
+fn hash_bucket(text : String, buckets : Int32) -> Int32 {
+  let mut h = 5381
+  for c in text {
+    h = (h * 33 + c.to_int()) % 1000003
+  }
+  h % buckets
+}
+
+// ---------- parsing ----------
+
+///|
+fn split_fields(line : String, sep : String) -> Array[String] {
+  let result : Array[String] = []
+  for part in line.split(sep) {
+    result.push(part.trim().to_owned())
+  }
+  result
+}
+
+///|
+fn make_event(
+  ts : Int32,
+  device : String,
+  status : String,
+  code : String,
+  barcode : String,
+) -> Event? {
+  if barcode == "" {
+    return None
+  }
+  match status {
+    "OK" => Some({ ts, device, barcode, ok: true, reason: None, })
+    "ERR" =>
+      if code == "" {
+        None
+      } else {
+        Some({ ts, device, barcode, ok: false, reason: Some(classify(code)), })
+      }
+    _ => None
+  }
+}
+
+///|
+/// Parse one line in any supported format. None = malformed/blank.
+pub fn parse_event(line : String) -> Event? {
+  let trimmed = line.trim().to_owned()
+  if trimmed == "" {
+    return None
+  }
+  let mut first = ' '
+  for c in trimmed {
+    first = c
+    break
+  }
+  if first == '{' {
+    return parse_json_event(trimmed)
+  }
+  if trimmed.contains(",") {
+    return parse_csv_event(trimmed)
+  }
+  let parts = split_fields(trimmed, " ")
+  let fields : Array[String] = []
+  for p in parts {
+    if p != "" {
+      fields.push(p)
+    }
+  }
+  if fields.length() >= 2 && fields[0].length() > 1 {
+    // Extended format starts with @<ts>.
+    let mut is_at = false
+    for c in fields[0] {
+      is_at = c == '@'
+      break
+    }
+    if is_at {
+      let ts_text = fields[0][1:].to_owned()
+      match parse_uint(ts_text) {
+        None => return None
+        Some(ts) =>
+          if fields.length() == 4 {
+            return make_event(ts, fields[1], fields[2], "", fields[3])
+          } else if fields.length() == 5 {
+            return make_event(ts, fields[1], fields[2], fields[3], fields[4])
+          } else {
+            return None
+          }
+      }
+    }
+  }
+  // Legacy format.
+  if fields.length() == 2 {
+    make_event(-1, "", fields[0], "", fields[1])
+  } else if fields.length() == 3 {
+    make_event(-1, "", fields[0], fields[1], fields[2])
+  } else {
+    None
+  }
+}
+
+///|
+/// CSV: ts,device,status,code,barcode (code empty or "-" for OK).
+fn parse_csv_event(line : String) -> Event? {
+  let f = split_fields(line, ",")
+  if f.length() != 5 {
+    return None
+  }
+  match parse_uint(f[0]) {
+    None => None
+    Some(ts) => {
+      let code = if f[3] == "-" { "" } else { f[3] }
+      make_event(ts, f[1], f[2], code, f[4])
+    }
+  }
+}
+
+///|
+/// JSON Lines subset: flat object with string/number values, no escapes.
+/// Keys: ts (number), device, status, code, barcode (strings).
+fn parse_json_event(line : String) -> Event? {
+  let tokens = split_fields(line, "\"")
+  let mut ts = -1
+  let mut device = ""
+  let mut status = ""
+  let mut code = ""
+  let mut barcode = ""
+  let mut i = 0
+  while i < tokens.length() {
+    let key = tokens[i]
+    if key == "ts" && i + 1 < tokens.length() {
+      // Next token looks like ":123," — keep only digits.
+      let mut digits = ""
+      for c in tokens[i + 1] {
+        if digit_value(c) >= 0 {
+          digits = digits + c.to_string()
+        }
+      }
+      match parse_uint(digits) {
+        Some(v) => ts = v
+        None => ()
+      }
+    } else if (
+        key == "device" || key == "status" || key == "code" || key == "barcode"
+      ) &&
+      i + 2 < tokens.length() {
+      let value = tokens[i + 2]
+      if key == "device" {
+        device = value
+      } else if key == "status" {
+        status = value
+      } else if key == "code" {
+        code = value
+      } else {
+        barcode = value
+      }
+    }
+    i += 1
+  }
+  if status == "" || barcode == "" {
+    None
+  } else {
+    make_event(ts, device, status, code, barcode)
+  }
+}
+
+///|
+/// Parse a batch: events sorted by timestamp (stable; untimed legacy
+/// events keep input order at the end), plus data-quality counters.
+pub fn parse_events(lines : Array[String]) -> ParseResult {
+  let events : Array[Event] = []
+  let seen_buckets : Array[Array[String]] = []
+  for _ in 0..<1024 {
+    seen_buckets.push([])
+  }
+  let mut malformed = 0
+  let mut total_lines = 0
+  let mut out_of_order = 0
+  let mut duplicate_lines = 0
+  let mut last_ts = -1
+  for line in lines {
+    let trimmed = line.trim().to_owned()
+    if trimmed == "" {
+      continue
+    }
+    total_lines += 1
+    let bucket = seen_buckets[hash_bucket(trimmed, 1024)]
+    let mut dup = false
+    for s in bucket {
+      if s == trimmed {
+        dup = true
+        break
+      }
+    }
+    if dup {
+      duplicate_lines += 1
+    } else {
+      bucket.push(trimmed)
+    }
+    match parse_event(trimmed) {
+      None => malformed += 1
+      Some(ev) => {
+        if ev.ts >= 0 {
+          if last_ts >= 0 && ev.ts < last_ts {
+            out_of_order += 1
+          }
+          last_ts = ev.ts
+        }
+        events.push(ev)
+      }
+    }
+  }
+  // Stable insertion sort by ts; untimed (-1) go last.
+  let key = fn(ev : Event) -> Int32 {
+    if ev.ts < 0 {
+      2147483647
+    } else {
+      ev.ts
+    }
+  }
+  let mut i = 1
+  while i < events.length() {
+    let cur = events[i]
+    let mut j = i - 1
+    while j >= 0 && key(events[j]) > key(cur) {
+      events[j + 1] = events[j]
+      j -= 1
+    }
+    events[j + 1] = cur
+    i += 1
+  }
+  { events, malformed, total_lines, out_of_order, duplicate_lines, }
+}
+
+///|
+pub fn data_quality(parsed : ParseResult) -> DataQuality {
+  let n = parsed.total_lines.to_double()
+  if parsed.total_lines == 0 {
+    { malformed_rate: 0.0, out_of_order_rate: 0.0, duplicate_rate: 0.0, }
+  } else {
+    {
+      malformed_rate: parsed.malformed.to_double() / n,
+      out_of_order_rate: parsed.out_of_order.to_double() / n,
+      duplicate_rate: parsed.duplicate_lines.to_double() / n,
+    }
+  }
+}
+
+// ---------- EAN-13 barcode validation ----------
+
+///|
+/// EAN-13 validation outcome. `NotEan13` means the code is not a
+/// 13-digit candidate at all (e.g. an internal parcel id), so no
+/// judgement is made; `BadCheckDigit` means the label itself is
+/// invalid, which is a label problem, not a scanner problem.
+#derive(Eq, Debug)
+pub(all) enum BarcodeStatus {
+  ValidEan13
+  BadCheckDigit
+  BadFormat
+  NotEan13
+}
+
+///|
+/// Expected EAN-13 check digit for the first 12 digits, if all digits.
+pub fn ean13_check_digit(first12 : String) -> Int32? {
+  if first12.length() != 12 {
+    return None
+  }
+  let mut sum = 0
+  let mut pos = 0
+  for c in first12 {
+    let d = digit_value(c)
+    if d < 0 {
+      return None
+    }
+    // Positions are 1-based from the left; even positions weigh 3.
+    sum += if pos % 2 == 1 { d * 3 } else { d }
+    pos += 1
+  }
+  Some((10 - sum % 10) % 10)
+}
+
+///|
+pub fn check_ean13(code : String) -> BarcodeStatus {
+  if code.length() != 13 {
+    return NotEan13
+  }
+  let digits : Array[Int32] = []
+  for c in code {
+    let d = digit_value(c)
+    if d < 0 {
+      return BadFormat
+    }
+    digits.push(d)
+  }
+  let first12 = code[0:12].to_owned()
+  match ean13_check_digit(first12) {
+    Some(expected) =>
+      if expected == digits[12] {
+        ValidEan13
+      } else {
+        BadCheckDigit
+      }
+    None => BadFormat
+  }
+}
+
+///|
+/// A parcel that keeps failing and should be quarantined for manual
+/// re-check instead of looping around the sorting line.
+#derive(Debug)
+pub(all) struct RepeatParcel {
+  barcode : String
+  failures : Int32
+  scans : Int32
+  first_failure_ts : Int32
+  last_failure_ts : Int32
+}
+
+///|
+/// Internal per-barcode aggregate shared by batch and streaming paths.
+pub struct BarcodeStat {
+  barcode : String
+  mut scans : Int32
+  mut failures : Int32
+  mut first_failure_ts : Int32
+  mut last_failure_ts : Int32
+  mut min_failure_gap : Int32
+}
+
+///|
+fn barcode_stat_new(barcode : String) -> BarcodeStat {
+  {
+    barcode,
+    scans: 0,
+    failures: 0,
+    first_failure_ts: -1,
+    last_failure_ts: -1,
+    min_failure_gap: -1,
+  }
+}
+
+///|
+fn barcode_stat_add(stat : BarcodeStat, ev : Event) -> Unit {
+  stat.scans += 1
+  if !ev.ok {
+    if stat.first_failure_ts < 0 {
+      stat.first_failure_ts = ev.ts
+    }
+    if stat.last_failure_ts >= 0 && ev.ts >= stat.last_failure_ts {
+      let gap = ev.ts - stat.last_failure_ts
+      if stat.min_failure_gap < 0 || gap < stat.min_failure_gap {
+        stat.min_failure_gap = gap
+      }
+    }
+    stat.last_failure_ts = ev.ts
+    stat.failures += 1
+  }
+}
+
+///|
+/// Quarantine rule: at least `min_failures` failures, or at least two
+/// failures no more than `window_secs` apart (short-loop recirculation).
+fn is_repeat(
+  stat : BarcodeStat,
+  min_failures : Int32,
+  window_secs : Int32,
+) -> Bool {
+  stat.failures >= min_failures ||
+  (
+    stat.failures >= 2 &&
+    stat.min_failure_gap >= 0 &&
+    stat.min_failure_gap <= window_secs
+  )
+}
+
+///|
+fn repeats_from_stats(
+  stats : Array[BarcodeStat],
+  min_failures : Int32,
+  window_secs : Int32,
+) -> Array[RepeatParcel] {
+  let result : Array[RepeatParcel] = []
+  for s in stats {
+    if is_repeat(s, min_failures, window_secs) {
+      result.push({
+        barcode: s.barcode,
+        failures: s.failures,
+        scans: s.scans,
+        first_failure_ts: s.first_failure_ts,
+        last_failure_ts: s.last_failure_ts,
+      })
+    }
+  }
+  // Deterministic order: failures desc, then barcode asc.
+  let mut i = 1
+  while i < result.length() {
+    let cur = result[i]
+    let mut j = i - 1
+    while j >= 0 &&
+          (
+            result[j].failures < cur.failures ||
+            (
+              result[j].failures == cur.failures &&
+              result[j].barcode > cur.barcode
+            )
+          ) {
+      result[j + 1] = result[j]
+      j -= 1
+    }
+    result[j + 1] = cur
+    i += 1
+  }
+  result
+}
+
+///|
+/// Find repeat-failing parcels in a batch of events.
+pub fn find_repeat_parcels(
+  events : Array[Event],
+  min_failures : Int32,
+  window_secs : Int32,
+) -> Array[RepeatParcel] {
+  let config = {
+    ..default_config(),
+    repeat_min_failures: min_failures,
+    repeat_window_secs: window_secs,
+    max_tracked_barcodes: events.length() + 1,
+  }
+  diagnose(events, config).repeats
+}
+
+// ---------- time windows + drift detection ----------
+
+///|
+/// Failure statistics for one fixed-length time window.
+#derive(Debug)
+pub(all) struct WindowStat {
+  index : Int32
+  start_ts : Int32
+  total : Int32
+  failures : Int32
+  rate : Double
+}
+
+///|
+/// Bucket timed events into windows of `window_secs` seconds, aligned
+/// to the first timed event. Empty windows inside the span are kept
+/// (rate 0) so trend/drift algorithms see the real time axis.
+/// Untimed legacy events are ignored here.
+pub fn window_rates(
+  events : Array[Event],
+  window_secs : Int32,
+) -> Array[WindowStat] {
+  let result : Array[WindowStat] = []
+  if window_secs <= 0 {
+    return result
+  }
+  let mut origin = -1
+  for ev in events {
+    if ev.ts >= 0 && (origin < 0 || ev.ts < origin) {
+      origin = ev.ts
+    }
+  }
+  if origin < 0 {
+    return result
+  }
+  let totals : Array[Int32] = []
+  let fails : Array[Int32] = []
+  for ev in events {
+    if ev.ts < 0 {
+      continue
+    }
+    let idx = (ev.ts - origin) / window_secs
+    while totals.length() <= idx {
+      totals.push(0)
+      fails.push(0)
+    }
+    totals[idx] += 1
+    if !ev.ok {
+      fails[idx] += 1
+    }
+  }
+  for i, total in totals {
+    result.push({
+      index: i,
+      start_ts: origin + i * window_secs,
+      total,
+      failures: fails[i],
+      rate: if total == 0 {
+        0.0
+      } else {
+        fails[i].to_double() / total.to_double()
+      },
+    })
+  }
+  result
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) enum AlertLevel {
+  Normal
+  Warning
+  Critical
+}
+
+///|
+/// Drift evidence: EWMA of the window failure rate and one-sided upper
+/// CUSUM `S = max(0, S + rate - baseline - allowance)`. CUSUM catches
+/// small persistent upward shifts (a scanner window slowly dirtying)
+/// that a fixed threshold on a single window would miss, while the
+/// allowance term keeps ordinary noise from accumulating.
+#derive(Debug)
+pub(all) struct DriftAlert {
+  level : AlertLevel
+  triggered : Bool
+  window_index : Int32
+  ewma : Double
+  cusum : Double
+  baseline : Double
+  peak_rate : Double
+}
+
+///|
+pub fn detect_drift(
+  windows : Array[WindowStat],
+  baseline : Double,
+  allowance : Double,
+  threshold : Double,
+  alpha : Double,
+) -> DriftAlert {
+  let mut ewma = baseline
+  let mut cusum = 0.0
+  let mut peak = 0.0
+  let mut trigger_window = -1
+  for w in windows {
+    if w.total == 0 {
+      continue
+    }
+    ewma = alpha * w.rate + (1.0 - alpha) * ewma
+    cusum = dmax(0.0, cusum + w.rate - baseline - allowance)
+    peak = dmax(peak, w.rate)
+    if trigger_window < 0 && cusum > threshold {
+      trigger_window = w.index
+    }
+  }
+  let triggered = trigger_window >= 0
+  let level = if cusum > 2.0 * threshold ||
+    (triggered && ewma > baseline + 4.0 * allowance + threshold) {
+    Critical
+  } else if triggered || cusum > threshold / 2.0 {
+    Warning
+  } else {
+    Normal
+  }
+  {
+    level,
+    triggered,
+    window_index: trigger_window,
+    ewma,
+    cusum,
+    baseline,
+    peak_rate: peak,
+  }
+}
+
+// ---------- statistical inference ----------
+
+///|
+#derive(Debug)
+pub(all) struct ConfidenceInterval {
+  low : Double
+  high : Double
+  center : Double
+}
+
+///|
+/// Wilson score interval for a binomial proportion. Unlike the naive
+/// normal interval it stays inside [0, 1] and behaves for small samples
+/// and rates near 0 — exactly the regime of scan failure rates.
+/// `z` = 1.96 gives roughly 95% confidence.
+pub fn wilson_interval(
+  failures : Int32,
+  total : Int32,
+  z : Double,
+) -> ConfidenceInterval {
+  if total <= 0 {
+    return { low: 0.0, high: 1.0, center: 0.0, }
+  }
+  let n = total.to_double()
+  let p = failures.to_double() / n
+  let z2 = z * z
+  let denom = 1.0 + z2 / n
+  let center = (p + z2 / (2.0 * n)) / denom
+  let margin = z *
+    @math.pow(p * (1.0 - p) / n + z2 / (4.0 * n * n), 0.5) /
+    denom
+  { low: clamp01(center - margin), high: clamp01(center + margin), center, }
+}
+
+///|
+#derive(Debug)
+pub(all) struct RateComparison {
+  rate_a : Double
+  rate_b : Double
+  z : Double
+  significant : Bool
+}
+
+///|
+/// Two-proportion z-test (pooled, normal approximation): is device/shift
+/// A's failure rate really different from B's, or is it small-sample
+/// noise? Significant when |z| > 1.96 (roughly 95%).
+pub fn compare_rates(
+  failures_a : Int32,
+  total_a : Int32,
+  failures_b : Int32,
+  total_b : Int32,
+) -> RateComparison {
+  if total_a <= 0 || total_b <= 0 {
+    return { rate_a: 0.0, rate_b: 0.0, z: 0.0, significant: false, }
+  }
+  let na = total_a.to_double()
+  let nb = total_b.to_double()
+  let rate_a = failures_a.to_double() / na
+  let rate_b = failures_b.to_double() / nb
+  let pooled = (failures_a + failures_b).to_double() / (na + nb)
+  if pooled <= 0.0 || pooled >= 1.0 {
+    return { rate_a, rate_b, z: 0.0, significant: false, }
+  }
+  let se = @math.pow(pooled * (1.0 - pooled) * (1.0 / na + 1.0 / nb), 0.5)
+  let z = (rate_a - rate_b) / se
+  { rate_a, rate_b, z, significant: dabs(z) > 1.96, }
+}
+
+// ---------- trend forecast ----------
+
+///|
+/// Least-squares fit of window failure rate vs window index.
+/// `windows_to_threshold` is None when there is no upward trend —
+/// the engine refuses to forecast a crossing that the data does not
+/// support. It is 0 when the fitted line is already at/above threshold.
+#derive(Debug)
+pub(all) struct TrendForecast {
+  slope : Double
+  intercept : Double
+  r_squared : Double
+  will_cross : Bool
+  windows_to_threshold : Double?
+}
+
+///|
+pub fn forecast_trend(
+  windows : Array[WindowStat],
+  threshold : Double,
+) -> TrendForecast {
+  let xs : Array[Double] = []
+  let ys : Array[Double] = []
+  for w in windows {
+    if w.total > 0 {
+      xs.push(w.index.to_double())
+      ys.push(w.rate)
+    }
+  }
+  let n = xs.length()
+  if n < 2 {
+    return {
+      slope: 0.0,
+      intercept: if n == 1 {
+        ys[0]
+      } else {
+        0.0
+      },
+      r_squared: 0.0,
+      will_cross: false,
+      windows_to_threshold: None,
+    }
+  }
+  let mut sx = 0.0
+  let mut sy = 0.0
+  for i in 0..<n {
+    sx += xs[i]
+    sy += ys[i]
+  }
+  let mx = sx / n.to_double()
+  let my = sy / n.to_double()
+  let mut sxx = 0.0
+  let mut sxy = 0.0
+  let mut syy = 0.0
+  for i in 0..<n {
+    let dx = xs[i] - mx
+    let dy = ys[i] - my
+    sxx += dx * dx
+    sxy += dx * dy
+    syy += dy * dy
+  }
+  if sxx <= 0.0 {
+    return {
+      slope: 0.0,
+      intercept: my,
+      r_squared: 0.0,
+      will_cross: false,
+      windows_to_threshold: None,
+    }
+  }
+  let slope = sxy / sxx
+  let intercept = my - slope * mx
+  let r2 = if syy <= 0.0 { 0.0 } else { clamp01(sxy * sxy / (sxx * syy)) }
+  let last_x = xs[n - 1]
+  let fitted_last = intercept + slope * last_x
+  if fitted_last >= threshold {
+    {
+      slope,
+      intercept,
+      r_squared: r2,
+      will_cross: true,
+      windows_to_threshold: Some(0.0),
+    }
+  } else if slope <= 0.0000001 {
+    {
+      slope,
+      intercept,
+      r_squared: r2,
+      will_cross: false,
+      windows_to_threshold: None,
+    }
+  } else {
+    let cross_x = (threshold - intercept) / slope
+    {
+      slope,
+      intercept,
+      r_squared: r2,
+      will_cross: true,
+      windows_to_threshold: Some(dmax(0.0, cross_x - last_x)),
+    }
+  }
+}
+
+// ---------- load balance ----------
+
+///|
+/// Load distribution across devices/chutes. Shannon entropy (and its
+/// normalised form, 1 = perfectly even) plus the Gini coefficient
+/// (0 = even, towards 1 = concentrated) quantify single-point overload
+/// instead of eyeballing raw counts.
+#derive(Debug)
+pub(all) struct LoadBalance {
+  device_count : Int32
+  entropy : Double
+  normalized_entropy : Double
+  gini : Double
+  max_device : String
+  max_share : Double
+  overloaded : Bool
+  advice : String
+}
+
+///|
+fn load_from_totals(
+  names : Array[String],
+  totals : Array[Int32],
+) -> LoadBalance {
+  let n = names.length()
+  let mut sum = 0
+  for t in totals {
+    sum += t
+  }
+  if n == 0 || sum == 0 {
+    return {
+      device_count: n,
+      entropy: 0.0,
+      normalized_entropy: 0.0,
+      gini: 0.0,
+      max_device: "",
+      max_share: 0.0,
+      overloaded: false,
+      advice: "无设备数据，无法判断负载均衡",
+    }
+  }
+  let mut entropy = 0.0
+  let mut max_share = 0.0
+  let mut max_device = ""
+  for i in 0..<n {
+    let p = totals[i].to_double() / sum.to_double()
+    if p > 0.0 {
+      entropy -= p * @math.ln(p)
+    }
+    if p > max_share {
+      max_share = p
+      max_device = names[i]
+    }
+  }
+  let normalized = if n > 1 {
+    clamp01(entropy / @math.ln(n.to_double()))
+  } else {
+    0.0
+  }
+  let mean = sum.to_double() / n.to_double()
+  let mut diff_sum = 0.0
+  for i in 0..<n {
+    for j in 0..<n {
+      diff_sum += dabs(totals[i].to_double() - totals[j].to_double())
+    }
+  }
+  let gini = diff_sum / (2.0 * n.to_double() * n.to_double() * mean)
+  let overloaded = n >= 2 && max_share > 1.5 / n.to_double() && max_share > 0.4
+  let advice = if overloaded {
+    "设备 \{max_device} 承担 \{pct(max_share)} 负载，超过均分1.5倍，建议向其他分拣口分流并检查该口排队"
+  } else if n == 1 {
+    "只有一个设备有数据，无法分流；单点故障风险需靠备机"
+  } else {
+    "负载分布基本均衡，无需分流"
+  }
+  {
+    device_count: n,
+    entropy,
+    normalized_entropy: normalized,
+    gini,
+    max_device,
+    max_share,
+    overloaded,
+    advice,
+  }
+}
+
+///|
+/// Analyse load balance across devices/chutes in a batch of events.
+/// Events without a device id are ignored here.
+pub fn analyze_load(events : Array[Event]) -> LoadBalance {
+  let names : Array[String] = []
+  let totals : Array[Int32] = []
+  for ev in events {
+    if ev.device == "" {
+      continue
+    }
+    let mut idx = -1
+    for i, name in names {
+      if name == ev.device {
+        idx = i
+        break
+      }
+    }
+    if idx < 0 {
+      names.push(ev.device)
+      totals.push(1)
+    } else {
+      totals[idx] += 1
+    }
+  }
+  load_from_totals(names, totals)
+}
+
+// ---------- root-cause inference ----------
+
+///|
+#derive(Eq, Debug)
+pub(all) enum RootCause {
+  SingleDeviceFault
+  LabelBatchProblem
+  OrientationProblem
+  SystemicProblem
+}
+
+///|
+pub fn root_cause_label(cause : RootCause) -> String {
+  match cause {
+    SingleDeviceFault => "单设备故障（清洁/检修扫描头）"
+    LabelBatchProblem => "面单批次问题（条码印刷/破损）"
+    OrientationProblem => "上件姿态问题（摆正/上件培训）"
+    SystemicProblem => "系统性问题（全线排查）"
+  }
+}
+
+///|
+/// One ranked root-cause hypothesis with explainable evidence.
+/// `score` is in [0, 1]; formulas are documented in README.
+#derive(Debug)
+pub(all) struct Hypothesis {
+  cause : RootCause
+  score : Double
+  evidence : String
+  action : String
+}
+
+///|
+/// Aggregated features the root-cause scoring consumes. Batch and
+/// streaming paths both build this, so they cannot disagree.
+priv struct Features {
+  total : Int32
+  failures : Int32
+  barcode_damaged : Int32
+  bad_orientation : Int32
+  scanner_dirty : Int32
+  no_read : Int32
+  invalid_barcode_failures : Int32
+  device_names : Array[String]
+  device_failures : Array[Int32]
+  burst_share : Double
+}
+
+///|
+fn hypotheses_from_features(f : Features) -> Array[Hypothesis] {
+  let result : Array[Hypothesis] = []
+  if f.failures == 0 || f.total == 0 {
+    return result
+  }
+  let fails = f.failures.to_double()
+  let rate = fails / f.total.to_double()
+  let label_share = f.barcode_damaged.to_double() / fails
+  let orient_share = f.bad_orientation.to_double() / fails
+  let scanner_share = (f.scanner_dirty + f.no_read).to_double() / fails
+  let invalid_share = f.invalid_barcode_failures.to_double() / fails
+  let mut max_reason_share = label_share
+  max_reason_share = dmax(max_reason_share, orient_share)
+  max_reason_share = dmax(max_reason_share, scanner_share)
+  // Device concentration of failures: max share + Herfindahl index.
+  let mut device_failures_total = 0
+  for x in f.device_failures {
+    device_failures_total += x
+  }
+  let mut max_device_share = 0.0
+  let mut hhi = 0.0
+  let mut max_device = ""
+  if device_failures_total > 0 {
+    for i, x in f.device_failures {
+      let share = x.to_double() / device_failures_total.to_double()
+      hhi += share * share
+      if share > max_device_share {
+        max_device_share = share
+        max_device = f.device_names[i]
+      }
+    }
+  }
+  let dispersion = if device_failures_total > 0 {
+    1.0 - max_device_share
+  } else {
+    0.5
+  }
+  let device_score = clamp01(
+      0.45 * max_device_share + 0.30 * scanner_share + 0.25 * hhi,
+    ) *
+    (if device_failures_total > 0 { 1.0 } else { 0.5 })
+  let label_score = clamp01(
+    0.65 * label_share + 0.20 * invalid_share + 0.15 * dispersion * label_share,
+  )
+  let orient_score = clamp01(
+    0.80 * orient_share + 0.20 * dispersion * orient_share,
+  )
+  let systemic_score = clamp01(
+    0.40 * dmin(1.0, rate / 0.25) +
+    0.30 * dispersion * (1.0 - max_reason_share) +
+    0.30 * f.burst_share * (1.0 - max_reason_share),
+  )
+  result.push({
+    cause: SingleDeviceFault,
+    score: device_score,
+    evidence: if max_device == "" {
+      "日志无设备字段，无法定位单设备；扫描头类失败(E03+E04)占 \{pct(scanner_share)}"
+    } else {
+      "失败最集中的设备 \{max_device} 占全部失败 \{pct(max_device_share)}，扫描头类失败(E03+E04)占 \{pct(scanner_share)}，设备集中度HHI=\{num2(hhi)}"
+    },
+    action: if max_device == "" {
+      "日志补设备字段后再定位，逐台清洁扫描头排查"
+    } else {
+      "清洁并检修 \{max_device} 扫描头，复测后再放行"
+    },
+  })
+  result.push({
+    cause: LabelBatchProblem,
+    score: label_score,
+    evidence: "条码破损(E01)占失败 \{pct(label_share)}，其中校验位无效条码占失败 \{pct(invalid_share)}，失败在设备间分散度 \{pct(dispersion)}",
+    action: "抽查该批面单印刷质量，问题包裹换面单后复检",
+  })
+  result.push({
+    cause: OrientationProblem,
+    score: orient_score,
+    evidence: "姿态不正(E02)占失败 \{pct(orient_share)}，失败在设备间分散度 \{pct(dispersion)}",
+    action: "检查上件环节摆正与皮带姿态，必要时培训上件人员",
+  })
+  result.push({
+    cause: SystemicProblem,
+    score: systemic_score,
+    evidence: "整体失败率 \{pct(rate)}，失败时间聚集度(最忙窗口占比) \{pct(f.burst_share)}，无单一主导原因(最高原因占比 \{pct(max_reason_share)})",
+    action: "全线排查：电源/网络/上游供件与多设备状态一起查",
+  })
+  // Sort by score desc (stable for ties: device, label, orientation, systemic).
+  let mut i = 1
+  while i < result.length() {
+    let cur = result[i]
+    let mut j = i - 1
+    while j >= 0 && result[j].score < cur.score {
+      result[j + 1] = result[j]
+      j -= 1
+    }
+    result[j + 1] = cur
+    i += 1
+  }
+  result
+}
+
+///|
+/// Rank root-cause hypotheses for a batch of events. Empty when there
+/// are no failures — no failure, no diagnosis to invent.
+pub fn diagnose_root_causes(events : Array[Event]) -> Array[Hypothesis] {
+  let d = new_stream_diagnoser(default_config())
+  for ev in events {
+    d.feed_event(ev)
+  }
+  hypotheses_from_features(d.features())
+}
+
+// ---------- configuration + streaming diagnoser ----------
+
+///|
+/// Tunable parameters. Defaults are starting points and must be
+/// calibrated on site (see README); they are not universal constants.
+#derive(Debug)
+pub(all) struct DiagnoseConfig {
+  window_secs : Int32
+  repeat_min_failures : Int32
+  repeat_window_secs : Int32
+  baseline_rate : Double
+  cusum_allowance : Double
+  cusum_threshold : Double
+  ewma_alpha : Double
+  alert_rate : Double
+  max_tracked_barcodes : Int32
+}
+
+///|
+pub fn default_config() -> DiagnoseConfig {
+  {
+    window_secs: 60,
+    repeat_min_failures: 3,
+    repeat_window_secs: 300,
+    baseline_rate: 0.02,
+    cusum_allowance: 0.01,
+    cusum_threshold: 0.10,
+    ewma_alpha: 0.3,
+    alert_rate: 0.10,
+    max_tracked_barcodes: 10000,
+  }
+}
+
+///|
+/// Full diagnosis output, identical whether produced in batch or by
+/// streaming events one by one.
+#derive(Debug)
+pub(all) struct Diagnosis {
+  total : Int32
+  failures : Int32
+  malformed : Int32
+  failure_rate : Double
+  ci : ConfidenceInterval
+  invalid_barcode_failures : Int32
+  repeats : Array[RepeatParcel]
+  windows : Array[WindowStat]
+  drift : DriftAlert
+  hypotheses : Array[Hypothesis]
+  load : LoadBalance
+  trend : TrendForecast
+  tracked_barcodes : Int32
+}
+
+///|
+/// Streaming diagnoser. Memory does not grow with the number of events:
+/// counters and per-device aggregates are O(devices), windows are
+/// O(timespan / window_secs), and the per-barcode table is capped at
+/// `config.max_tracked_barcodes` with eviction of the entry with the
+/// fewest failures (oldest last failure breaks ties). Eviction can
+/// only lose repeat-parcel candidates, never corrupt the aggregates.
+/// Events are assumed roughly time-ordered; an event earlier than the
+/// first timed event falls into window 0.
+pub struct StreamDiagnoser {
+  config : DiagnoseConfig
+  mut total : Int32
+  mut failures : Int32
+  mut malformed : Int32
+  mut barcode_damaged : Int32
+  mut bad_orientation : Int32
+  mut scanner_dirty : Int32
+  mut no_read : Int32
+  mut unknown : Int32
+  mut invalid_barcode_failures : Int32
+  device_names : Array[String]
+  device_totals : Array[Int32]
+  device_failures : Array[Int32]
+  mut window_origin : Int32
+  window_totals : Array[Int32]
+  window_failures : Array[Int32]
+  barcode_stats : Array[BarcodeStat]
+  barcode_buckets : Array[Array[Int32]]
+}
+
+///|
+pub fn new_stream_diagnoser(config : DiagnoseConfig) -> StreamDiagnoser {
+  {
+    config,
+    total: 0,
+    failures: 0,
+    malformed: 0,
+    barcode_damaged: 0,
+    bad_orientation: 0,
+    scanner_dirty: 0,
+    no_read: 0,
+    unknown: 0,
+    invalid_barcode_failures: 0,
+    device_names: [],
+    device_totals: [],
+    device_failures: [],
+    window_origin: -1,
+    window_totals: [],
+    window_failures: [],
+    barcode_stats: [],
+    barcode_buckets: {
+      let buckets : Array[Array[Int32]] = []
+      for _ in 0..<1024 {
+        buckets.push([])
+      }
+      buckets
+    },
+  }
+}
+
+///|
+pub fn StreamDiagnoser::tracked_barcodes(self : StreamDiagnoser) -> Int32 {
+  self.barcode_stats.length()
+}
+
+///|
+pub fn StreamDiagnoser::feed_event(self : StreamDiagnoser, ev : Event) -> Unit {
+  self.total += 1
+  if !ev.ok {
+    self.failures += 1
+    match ev.reason {
+      Some(BarcodeDamaged) => self.barcode_damaged += 1
+      Some(BadOrientation) => self.bad_orientation += 1
+      Some(ScannerDirty) => self.scanner_dirty += 1
+      Some(NoRead) => self.no_read += 1
+      _ => self.unknown += 1
+    }
+    if check_ean13(ev.barcode) == BadCheckDigit {
+      self.invalid_barcode_failures += 1
+    }
+  }
+  if ev.device != "" {
+    let mut idx = -1
+    for i, name in self.device_names {
+      if name == ev.device {
+        idx = i
+        break
+      }
+    }
+    if idx < 0 {
+      self.device_names.push(ev.device)
+      self.device_totals.push(1)
+      self.device_failures.push(if ev.ok { 0 } else { 1 })
+    } else {
+      self.device_totals[idx] += 1
+      if !ev.ok {
+        self.device_failures[idx] += 1
+      }
+    }
+  }
+  if ev.ts >= 0 && self.config.window_secs > 0 {
+    if self.window_origin < 0 {
+      self.window_origin = ev.ts
+    }
+    let mut idx = (ev.ts - self.window_origin) / self.config.window_secs
+    if idx < 0 {
+      idx = 0
+    }
+    while self.window_totals.length() <= idx {
+      self.window_totals.push(0)
+      self.window_failures.push(0)
+    }
+    self.window_totals[idx] += 1
+    if !ev.ok {
+      self.window_failures[idx] += 1
+    }
+  }
+  // Per-barcode table with capped size + eviction, hash-indexed.
+  let cap = if self.config.max_tracked_barcodes < 1 {
+    1
+  } else {
+    self.config.max_tracked_barcodes
+  }
+  let bucket_idx = hash_bucket(ev.barcode, 1024)
+  let bucket = self.barcode_buckets[bucket_idx]
+  let mut found_idx = -1
+  for idx in bucket {
+    if self.barcode_stats[idx].barcode == ev.barcode {
+      found_idx = idx
+      break
+    }
+  }
+  if found_idx >= 0 {
+    barcode_stat_add(self.barcode_stats[found_idx], ev)
+  } else if self.barcode_stats.length() < cap {
+    let stat = barcode_stat_new(ev.barcode)
+    barcode_stat_add(stat, ev)
+    bucket.push(self.barcode_stats.length())
+    self.barcode_stats.push(stat)
+  } else {
+    // Evict fewest failures, oldest last failure on ties.
+    let mut victim = 0
+    for i, stat in self.barcode_stats {
+      let v = self.barcode_stats[victim]
+      if stat.failures < v.failures ||
+        (
+          stat.failures == v.failures &&
+          stat.last_failure_ts < v.last_failure_ts
+        ) {
+        victim = i
+      }
+    }
+    // Remove victim from its old bucket.
+    let old_bucket = self.barcode_buckets[hash_bucket(
+        self.barcode_stats[victim].barcode,
+        1024,
+      )]
+    let kept : Array[Int32] = []
+    for idx in old_bucket {
+      if idx != victim {
+        kept.push(idx)
+      }
+    }
+    self.barcode_buckets[hash_bucket(self.barcode_stats[victim].barcode, 1024)] = kept
+    let stat = barcode_stat_new(ev.barcode)
+    barcode_stat_add(stat, ev)
+    self.barcode_stats[victim] = stat
+    self.barcode_buckets[bucket_idx].push(victim)
+  }
+}
+
+///|
+/// Feed one raw log line; returns false (and counts malformed) when the
+/// line cannot be parsed. Blank lines are ignored and return true.
+pub fn StreamDiagnoser::feed_line(
+  self : StreamDiagnoser,
+  line : String,
+) -> Bool {
+  if line.trim().to_owned() == "" {
+    return true
+  }
+  match parse_event(line) {
+    Some(ev) => {
+      self.feed_event(ev)
+      true
+    }
+    None => {
+      self.malformed += 1
+      false
+    }
+  }
+}
+
+///|
+fn StreamDiagnoser::features(self : StreamDiagnoser) -> Features {
+  let mut burst = 0.0
+  if self.failures > 0 {
+    let mut max_window_failures = 0
+    for x in self.window_failures {
+      if x > max_window_failures {
+        max_window_failures = x
+      }
+    }
+    burst = max_window_failures.to_double() / self.failures.to_double()
+  }
+  {
+    total: self.total,
+    failures: self.failures,
+    barcode_damaged: self.barcode_damaged,
+    bad_orientation: self.bad_orientation,
+    scanner_dirty: self.scanner_dirty,
+    no_read: self.no_read,
+    invalid_barcode_failures: self.invalid_barcode_failures,
+    device_names: self.device_names,
+    device_failures: self.device_failures,
+    burst_share: burst,
+  }
+}
+
+///|
+pub fn StreamDiagnoser::finish(self : StreamDiagnoser) -> Diagnosis {
+  let windows : Array[WindowStat] = []
+  for i, total in self.window_totals {
+    windows.push({
+      index: i,
+      start_ts: self.window_origin + i * self.config.window_secs,
+      total,
+      failures: self.window_failures[i],
+      rate: if total == 0 {
+        0.0
+      } else {
+        self.window_failures[i].to_double() / total.to_double()
+      },
+    })
+  }
+  {
+    total: self.total,
+    failures: self.failures,
+    malformed: self.malformed,
+    failure_rate: if self.total == 0 {
+      0.0
+    } else {
+      self.failures.to_double() / self.total.to_double()
+    },
+    ci: wilson_interval(self.failures, self.total, 1.96),
+    invalid_barcode_failures: self.invalid_barcode_failures,
+    repeats: repeats_from_stats(
+      self.barcode_stats,
+      self.config.repeat_min_failures,
+      self.config.repeat_window_secs,
+    ),
+    windows,
+    drift: detect_drift(
+      windows,
+      self.config.baseline_rate,
+      self.config.cusum_allowance,
+      self.config.cusum_threshold,
+      self.config.ewma_alpha,
+    ),
+    hypotheses: hypotheses_from_features(self.features()),
+    load: load_from_totals(self.device_names, self.device_totals),
+    trend: forecast_trend(windows, self.config.alert_rate),
+    tracked_barcodes: self.barcode_stats.length(),
+  }
+}
+
+///|
+/// Batch diagnosis. Implemented by feeding the streaming diagnoser, so
+/// batch and streaming results agree by construction (tested anyway).
+pub fn diagnose(events : Array[Event], config : DiagnoseConfig) -> Diagnosis {
+  let d = new_stream_diagnoser(config)
+  for ev in events {
+    d.feed_event(ev)
+  }
+  d.finish()
+}
+
+///|
+fn alert_label(level : AlertLevel) -> String {
+  match level {
+    Normal => "正常"
+    Warning => "警告"
+    Critical => "严重"
+  }
+}
+
+///|
+/// Render a diagnosis as a plain-text report for shift handover.
+pub fn render_diagnosis(d : Diagnosis) -> String {
+  let lines : Array[String] = []
+  lines.push("分拣扫码故障诊断")
+  lines.push(
+    "总计: \{d.total}  失败: \{d.failures}  失败率: \{pct(d.failure_rate)}",
+  )
+  lines.push(
+    "真实失败率95%置信区间: \{pct(d.ci.low)} ~ \{pct(d.ci.high)}",
+  )
+  if d.malformed > 0 {
+    lines.push("格式异常行: \{d.malformed}")
+  }
+  if d.invalid_barcode_failures > 0 {
+    lines.push(
+      "校验位无效条码导致的失败: \{d.invalid_barcode_failures}（面单本身问题，非设备问题）",
+    )
+  }
+  lines.push(
+    "漂移检测: \{alert_label(d.drift.level)} EWMA=\{pct(d.drift.ewma)} CUSUM=\{num2(d.drift.cusum)} 基线=\{pct(d.drift.baseline)} 峰值窗口失败率=\{pct(d.drift.peak_rate)}",
+  )
+  if d.drift.triggered {
+    lines.push(
+      "CUSUM在第\{d.drift.window_index}个时间窗口越过阈值，疑似渐进退化或突发故障",
+    )
+  }
+  match d.trend.windows_to_threshold {
+    Some(w) =>
+      if w <= 0.0 {
+        lines.push(
+          "趋势预测: 拟合失败率已达到告警阈值（斜率\{num2(d.trend.slope * 100.0)}个百分点/窗口，R²=\{num2(d.trend.r_squared)}）",
+        )
+      } else {
+        lines.push(
+          "趋势预测: 按当前斜率\{num2(d.trend.slope * 100.0)}个百分点/窗口（R²=\{num2(d.trend.r_squared)}），约\{num2(w)}个窗口后达到告警阈值",
+        )
+      }
+    None => lines.push("趋势预测: 无上升趋势，不预测越界时间")
+  }
+  if d.hypotheses.length() > 0 {
+    lines.push("根因假设（按证据评分排序）:")
+    for h in d.hypotheses {
+      lines.push("  \{root_cause_label(h.cause)} 评分\{num2(h.score)}")
+      lines.push("    证据: \{h.evidence}")
+      lines.push("    处置: \{h.action}")
+    }
+  }
+  if d.repeats.length() > 0 {
+    lines.push("需隔离复检的重复失败包裹:")
+    for r in d.repeats {
+      lines.push("  \{r.barcode} 失败\{r.failures}次/共扫描\{r.scans}次")
+    }
+  } else {
+    lines.push("需隔离复检的重复失败包裹: 无")
+  }
+  lines.push(
+    "负载均衡: 设备\{d.load.device_count}台 归一化熵=\{num2(d.load.normalized_entropy)} 基尼=\{num2(d.load.gini)} 最大负载设备\{d.load.max_device}占\{pct(d.load.max_share)}",
+  )
+  lines.push("负载建议: \{d.load.advice}")
+  lines.push(render_window_chart(d.windows))
+  lines.push("处置清单:")
+  let mut step = 1
+  if d.hypotheses.length() > 0 {
+    lines.push("  \{step}. \{d.hypotheses[0].action}")
+    step += 1
+  }
+  if d.repeats.length() > 0 {
+    lines.push(
+      "  \{step}. 隔离复检名单中\{d.repeats.length()}件包裹，人工复检后再放行",
+    )
+    step += 1
+  }
+  if d.drift.triggered {
+    lines.push(
+      "  \{step}. 漂移已触发：处理后观察后续窗口CUSUM是否回落，未回落继续升级",
+    )
+    step += 1
+  }
+  if d.load.overloaded {
+    lines.push("  \{step}. \{d.load.advice}")
+    step += 1
+  }
+  if step == 1 {
+    lines.push("  无需处置，保持观察")
+  }
+  let mut text = ""
+  for i, line in lines {
+    if i > 0 {
+      text = text + "\n"
+    }
+    text = text + line
+  }
+  text
+}
+
+///|
+/// ASCII bar chart of window failure rates (last 60 windows at most).
+/// Scale: 40 characters = 100% failure rate.
+pub fn render_window_chart(windows : Array[WindowStat]) -> String {
+  if windows.length() == 0 {
+    return "窗口失败率: 无带时间戳事件"
+  }
+  let start = if windows.length() > 60 { windows.length() - 60 } else { 0 }
+  let mut text = "窗口失败率趋势图（每格≈2.5%）:"
+  for i in start..<windows.length() {
+    let w = windows[i]
+    let bars = (w.rate * 40.0 + 0.5).to_int()
+    let mut bar = ""
+    for _ in 0..<bars {
+      bar = bar + "#"
+    }
+    text = text +
+      "\n  W\{w.index} \{pct(w.rate)} \{bar} (\{w.failures}/\{w.total})"
+  }
+  text
+}
+
+///|
+/// Machine-readable root-cause code for JSON export.
+pub fn root_cause_code(cause : RootCause) -> String {
+  match cause {
+    SingleDeviceFault => "single_device_fault"
+    LabelBatchProblem => "label_batch_problem"
+    OrientationProblem => "orientation_problem"
+    SystemicProblem => "systemic_problem"
+  }
+}
+
+///|
+fn json_escape(text : String) -> String {
+  let mut out = ""
+  for c in text {
+    if c == '"' {
+      out = out + "\\\""
+    } else if c == '\\' {
+      out = out + "\\\\"
+    } else if c == '\n' {
+      out = out + "\\n"
+    } else {
+      out = out + c.to_string()
+    }
+  }
+  out
+}
+
+///|
+/// Fixed 4-decimal rendering for JSON numbers (deterministic output).
+fn num4(x : Double) -> String {
+  let sign = if x < 0.0 { "-" } else { "" }
+  let scaled = (dabs(x) * 10000.0 + 0.5).to_int()
+  let frac = scaled % 10000
+  let mut frac_text = "\{frac}"
+  while frac_text.length() < 4 {
+    frac_text = "0" + frac_text
+  }
+  "\{sign}\{scaled / 10000}.\{frac_text}"
+}
+
+///|
+/// Export the diagnosis as JSON for handover/incident systems.
+/// Hand-written, deterministic field order, no external dependency.
+pub fn render_diagnosis_json(d : Diagnosis) -> String {
+  let mut hyps = ""
+  for i, h in d.hypotheses {
+    if i > 0 {
+      hyps = hyps + ","
+    }
+    hyps = hyps +
+      "{\"cause\":\"\{root_cause_code(h.cause)}\",\"score\":\{num4(h.score)},\"evidence\":\"\{json_escape(h.evidence)}\",\"action\":\"\{json_escape(h.action)}\"}"
+  }
+  let mut reps = ""
+  for i, r in d.repeats {
+    if i > 0 {
+      reps = reps + ","
+    }
+    reps = reps +
+      "{\"barcode\":\"\{json_escape(r.barcode)}\",\"failures\":\{r.failures},\"scans\":\{r.scans}}"
+  }
+  let level = match d.drift.level {
+    Normal => "normal"
+    Warning => "warning"
+    Critical => "critical"
+  }
+  let trend_windows = match d.trend.windows_to_threshold {
+    Some(w) => num4(w)
+    None => "null"
+  }
+  "{\"total\":\{d.total},\"failures\":\{d.failures},\"malformed\":\{d.malformed},\"failure_rate\":\{num4(d.failure_rate)},\"ci95\":{\"low\":\{num4(d.ci.low)},\"high\":\{num4(d.ci.high)}},\"invalid_barcode_failures\":\{d.invalid_barcode_failures},\"drift\":{\"level\":\"\{level}\",\"triggered\":\{d.drift.triggered},\"window_index\":\{d.drift.window_index},\"ewma\":\{num4(d.drift.ewma)},\"cusum\":\{num4(d.drift.cusum)}},\"hypotheses\":[\{hyps}],\"quarantine\":[\{reps}],\"load\":{\"device_count\":\{d.load.device_count},\"normalized_entropy\":\{num4(d.load.normalized_entropy)},\"gini\":\{num4(d.load.gini)},\"max_device\":\"\{json_escape(d.load.max_device)}\",\"max_share\":\{num4(d.load.max_share)},\"overloaded\":\{d.load.overloaded}},\"trend\":{\"slope\":\{num4(d.trend.slope)},\"r_squared\":\{num4(d.trend.r_squared)},\"windows_to_threshold\":\{trend_windows}}}"
+}
+
+///|
+/// Export the diagnosis as Markdown for shift-handover documents.
+pub fn render_diagnosis_markdown(d : Diagnosis) -> String {
+  let mut text = "# 分拣扫码故障诊断报告\n\n"
+  text = text + "| 指标 | 值 |\n|---|---|\n"
+  text = text + "| 总扫描 | \{d.total} |\n"
+  text = text + "| 失败 | \{d.failures} |\n"
+  text = text + "| 失败率 | \{pct(d.failure_rate)} |\n"
+  text = text +
+    "| 真实失败率95%置信区间 | \{pct(d.ci.low)} ~ \{pct(d.ci.high)} |\n"
+  text = text +
+    "| 漂移等级 | \{alert_label(d.drift.level)}（EWMA \{pct(d.drift.ewma)}，CUSUM \{num2(d.drift.cusum)}） |\n"
+  text = text +
+    "| 校验位无效条码失败 | \{d.invalid_barcode_failures} |\n"
+  text = text +
+    "\n## 窗口失败率\n\n```\n" +
+    render_window_chart(d.windows) +
+    "\n```\n"
+  if d.hypotheses.length() > 0 {
+    text = text +
+      "\n## 根因排序\n\n| 排名 | 根因 | 评分 | 证据 | 处置 |\n|---|---|---|---|---|\n"
+    for i, h in d.hypotheses {
+      text = text +
+        "| \{i + 1} | \{root_cause_label(h.cause)} | \{num2(h.score)} | \{h.evidence} | \{h.action} |\n"
+    }
+  }
+  text = text + "\n## 隔离复检名单\n\n"
+  if d.repeats.length() == 0 {
+    text = text + "无\n"
+  } else {
+    for r in d.repeats {
+      text = text +
+        "- `\{r.barcode}` 失败\{r.failures}次/共扫描\{r.scans}次\n"
+    }
+  }
+  text = text +
+    "\n## 负载均衡\n\n设备\{d.load.device_count}台，归一化熵\{num2(d.load.normalized_entropy)}，基尼系数\{num2(d.load.gini)}，最大负载\{d.load.max_device}占\{pct(d.load.max_share)}。\{d.load.advice}。\n"
+  text
+}

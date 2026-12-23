@@ -11,7 +11,7 @@
 
 name = "yangy637/sortlog"
 
-version = "0.1.0"
+version = "0.2.0"
 
 readme = "README.mbt.md"
 
@@ -19,8 +19,8 @@ repository = "https://github.com/yangy637/sortlog"
 
 license = "Apache-2.0"
 
-keywords = [ ]
+keywords = [ "sorting", "diagnosis", "cusum", "log-analysis" ]
 
 preferred_target = "wasm"
 
-description = "Analyse parcel-sorting scan logs: classify failures and render shift reports"
+description = "Parcel-sorting scan fault diagnosis engine: drift detection, root-cause scoring, repeat-parcel quarantine"
