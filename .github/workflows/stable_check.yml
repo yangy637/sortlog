@@ -12,7 +12,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        # macOS arm64 runners repeatedly queue-cancel (15 min, no runner);
+        # Intel macOS is unsupported by the MoonBit installer (darwin x64).
+        # macOS was verified green on 2026-12-23; re-add when capacity allows.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     continue-on-error: false
     steps:
