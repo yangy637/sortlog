@@ -246,6 +246,68 @@ test "uniform failures are not blamed on one device" {
 }
 
 ///|
+test "uniform scanner failures on two devices are not single-device" {
+  // Regression: scanner-type codes split evenly over two devices used
+  // to rank SingleDeviceFault first and advise inspecting one scanner.
+  let lines : Array[String] = []
+  for d in 1..<=2 {
+    for i in 0..<40 {
+      lines.push("@\{i} SCAN-0\{d} OK PKG-\{d}-\{i}")
+    }
+    for i in 0..<10 {
+      lines.push("@\{i} SCAN-0\{d} ERR E03 PKG-F\{d}-\{i}")
+    }
+  }
+  let hyps = @sortlog.diagnose_root_causes(@sortlog.parse_events(lines).events)
+  assert_true(hyps[0].cause != @sortlog.RootCause::SingleDeviceFault)
+  @test.assert_eq(hyps[0].cause, @sortlog.RootCause::SystemicProblem)
+  for h in hyps {
+    if h.cause == @sortlog.RootCause::SingleDeviceFault {
+      assert_true(h.score < 0.05)
+      assert_true(h.action.contains("不建议只检修某一台"))
+    }
+  }
+}
+
+///|
+test "near-uniform and concentrated scanner failures" {
+  // 55/45 split is still essentially uniform: no single-device blame.
+  let near : Array[String] = []
+  for i in 0..<40 {
+    near.push("@\{i} SCAN-01 OK PKG-A-\{i}")
+    near.push("@\{i} SCAN-02 OK PKG-B-\{i}")
+  }
+  for i in 0..<11 {
+    near.push("@\{i} SCAN-01 ERR E04 PKG-FA-\{i}")
+  }
+  for i in 0..<9 {
+    near.push("@\{i} SCAN-02 ERR E04 PKG-FB-\{i}")
+  }
+  let near_hyps = @sortlog.diagnose_root_causes(
+    @sortlog.parse_events(near).events,
+  )
+  assert_true(near_hyps[0].cause != @sortlog.RootCause::SingleDeviceFault)
+  // 90/10 split is genuinely concentrated: single device must win.
+  let conc : Array[String] = []
+  for i in 0..<40 {
+    conc.push("@\{i} SCAN-01 OK PKG-A-\{i}")
+    conc.push("@\{i} SCAN-02 OK PKG-B-\{i}")
+  }
+  for i in 0..<18 {
+    conc.push("@\{i} SCAN-01 ERR E03 PKG-FA-\{i}")
+  }
+  for i in 0..<2 {
+    conc.push("@\{i} SCAN-02 ERR E03 PKG-FB-\{i}")
+  }
+  let conc_hyps = @sortlog.diagnose_root_causes(
+    @sortlog.parse_events(conc).events,
+  )
+  @test.assert_eq(conc_hyps[0].cause, @sortlog.RootCause::SingleDeviceFault)
+  assert_true(conc_hyps[0].score > 0.5)
+  assert_true(conc_hyps[0].action.contains("SCAN-01"))
+}
+
+///|
 test "load balance entropy gini overload" {
   let balanced_lines : Array[String] = []
   for d in 1..<=4 {

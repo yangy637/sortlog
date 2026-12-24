@@ -1115,15 +1115,44 @@ fn hypotheses_from_features(f : Features) -> Array[Hypothesis] {
       }
     }
   }
+  // Concentration must be measured against the uniform baseline:
+  // failures split evenly over n devices give HHI = 1/n, which is
+  // evidence *against* a single-device fault, not for it. Normalizing
+  // HHI by that baseline maps uniform spread to 0 and all failures on
+  // one device to 1, for any device count.
+  let mut failing_devices = 0
+  for x in f.device_failures {
+    if x > 0 {
+      failing_devices += 1
+    }
+  }
+  let concentration = if failing_devices >= 2 {
+    let baseline = 1.0 / failing_devices.to_double()
+    clamp01((hhi - baseline) / (1.0 - baseline))
+  } else if failing_devices == 1 && f.device_names.length() >= 2 {
+    // Other devices were seen and never failed: maximally concentrated.
+    1.0
+  } else if failing_devices == 1 {
+    // Only one device in the whole log: concentration cannot be
+    // judged against peers, so stay neutral instead of exonerating
+    // or blaming it outright.
+    0.5
+  } else {
+    0.0
+  }
   let dispersion = if device_failures_total > 0 {
-    1.0 - max_device_share
+    1.0 - concentration
   } else {
     0.5
   }
-  let device_score = clamp01(
-      0.45 * max_device_share + 0.30 * scanner_share + 0.25 * hhi,
-    ) *
-    (if device_failures_total > 0 { 1.0 } else { 0.5 })
+  // Scanner-type codes only support a single-device verdict when the
+  // failures actually concentrate on that device; uniform scanner
+  // failures across devices must not blame one scanner.
+  let device_score = if device_failures_total > 0 {
+    clamp01(concentration * (0.55 + 0.45 * scanner_share))
+  } else {
+    clamp01(0.30 * scanner_share)
+  }
   let label_score = clamp01(
     0.65 * label_share + 0.20 * invalid_share + 0.15 * dispersion * label_share,
   )
@@ -1141,10 +1170,12 @@ fn hypotheses_from_features(f : Features) -> Array[Hypothesis] {
     evidence: if max_device == "" {
       "日志无设备字段，无法定位单设备；扫描头类失败(E03+E04)占 \{pct(scanner_share)}"
     } else {
-      "失败最集中的设备 \{max_device} 占全部失败 \{pct(max_device_share)}，扫描头类失败(E03+E04)占 \{pct(scanner_share)}，设备集中度HHI=\{num2(hhi)}"
+      "失败最集中的设备 \{max_device} 占全部失败 \{pct(max_device_share)}，扫描头类失败(E03+E04)占 \{pct(scanner_share)}，设备集中度HHI=\{num2(hhi)}（归一化集中度 \{num2(concentration)}，0=均匀分散）"
     },
     action: if max_device == "" {
       "日志补设备字段后再定位，逐台清洁扫描头排查"
+    } else if concentration < 0.20 {
+      "失败未集中于单台设备，不建议只检修某一台；全线清洁扫描头后复测"
     } else {
       "清洁并检修 \{max_device} 扫描头，复测后再放行"
     },
