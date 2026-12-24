@@ -24,6 +24,8 @@ pub fn default_config() -> DiagnoseConfig
 
 pub fn detect_drift(Array[WindowStat], Double, Double, Double, Double) -> DriftAlert
 
+pub fn device_drifts(Array[Event], DiagnoseConfig) -> Array[DeviceDrift]
+
 pub fn diagnose(Array[Event], DiagnoseConfig) -> Diagnosis
 
 pub fn diagnose_root_causes(Array[Event]) -> Array[Hypothesis]
@@ -114,6 +116,16 @@ pub(all) struct DataQuality {
 }
 
 #derive(@debug.Debug)
+pub(all) struct DeviceDrift {
+  device : String
+  total : Int32
+  failures : Int32
+  rate : Double
+  windows : Array[WindowStat]
+  drift : DriftAlert
+}
+
+#derive(@debug.Debug)
 pub(all) struct DiagnoseConfig {
   window_secs : Int32
   repeat_min_failures : Int32
@@ -137,6 +149,7 @@ pub(all) struct Diagnosis {
   repeats : Array[RepeatParcel]
   windows : Array[WindowStat]
   drift : DriftAlert
+  device_drifts : Array[DeviceDrift]
   hypotheses : Array[Hypothesis]
   load : LoadBalance
   trend : TrendForecast
@@ -252,6 +265,8 @@ pub struct StreamDiagnoser {
   device_names : Array[String]
   device_totals : Array[Int32]
   device_failures : Array[Int32]
+  device_window_totals : Array[Array[Int32]]
+  device_window_failures : Array[Array[Int32]]
   mut window_origin : Int32
   window_totals : Array[Int32]
   window_failures : Array[Int32]

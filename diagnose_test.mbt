@@ -407,3 +407,91 @@ test "render diagnosis markdown and json export" {
   assert_true(json.contains("\"LOOP\""))
   assert_true(json.contains("\"ci95\""))
 }
+
+///|
+test "device drill-down identifies the drifting scanner" {
+  let lines : Array[String] = []
+  for w in 0..<8 {
+    for i in 0..<20 {
+      // SCAN-BAD dirties gradually: failures per window 0,1,...,7.
+      if i < w {
+        lines.push("@\{w * 60 + i} SCAN-BAD ERR E03 PKG-B\{w}-\{i}")
+      } else {
+        lines.push("@\{w * 60 + i} SCAN-BAD OK PKG-B\{w}-\{i}")
+      }
+      // SCAN-OK stays healthy the whole shift.
+      lines.push("@\{w * 60 + i} SCAN-OK OK PKG-O\{w}-\{i}")
+    }
+  }
+  let events = @sortlog.parse_events(lines).events
+  let devs = @sortlog.device_drifts(events, @sortlog.default_config())
+  @test.assert_eq(devs.length(), 2)
+  @test.assert_eq(devs[0].device, "SCAN-BAD")
+  assert_true(devs[0].drift.triggered)
+  @test.assert_eq(devs[0].total, 160)
+  @test.assert_eq(devs[0].failures, 28)
+  @test.assert_eq(devs[0].windows.length(), 8)
+  @test.assert_eq(devs[0].windows[7].failures, 7)
+  @test.assert_eq(devs[1].device, "SCAN-OK")
+  assert_true(!devs[1].drift.triggered)
+  assert_true(devs[0].drift.cusum > devs[1].drift.cusum)
+  let d = @sortlog.diagnose(events, @sortlog.default_config())
+  assert_true(@sortlog.render_diagnosis(d).contains("设备下钻"))
+  assert_true(@sortlog.render_diagnosis(d).contains("SCAN-BAD"))
+  assert_true(@sortlog.render_diagnosis_markdown(d).contains("设备下钻"))
+  let json = @sortlog.render_diagnosis_json(d)
+  assert_true(json.contains("\"device_drifts\""))
+  assert_true(json.contains("\"SCAN-BAD\""))
+}
+
+///|
+test "device drill-down empty without device ids" {
+  let legacy = @sortlog.diagnose(
+    @sortlog.parse_events(["OK A", "ERR E03 B"]).events,
+    @sortlog.default_config(),
+  )
+  @test.assert_eq(legacy.device_drifts.length(), 0)
+  let empty = @sortlog.diagnose([], @sortlog.default_config())
+  @test.assert_eq(empty.device_drifts.length(), 0)
+  assert_true(!@sortlog.render_diagnosis(empty).contains("设备下钻"))
+}
+
+///|
+test "device drill-down streaming matches batch" {
+  let lines : Array[String] = []
+  for w in 0..<6 {
+    for i in 0..<10 {
+      if i < w {
+        lines.push("@\{w * 60 + i} SCAN-01 ERR E03 PKG-\{w}-\{i}")
+      } else {
+        lines.push("@\{w * 60 + i} SCAN-01 OK PKG-\{w}-\{i}")
+      }
+      lines.push("@\{w * 60 + i} SCAN-02 OK PKG2-\{w}-\{i}")
+    }
+  }
+  let batch = @sortlog.diagnose(
+    @sortlog.parse_events(lines).events,
+    @sortlog.default_config(),
+  )
+  let stream = @sortlog.new_stream_diagnoser(@sortlog.default_config())
+  for line in lines {
+    assert_true(stream.feed_line(line))
+  }
+  let streamed = stream.finish()
+  @test.assert_eq(streamed.device_drifts.length(), batch.device_drifts.length())
+  @test.assert_eq(
+    streamed.device_drifts[0].device,
+    batch.device_drifts[0].device,
+  )
+  assert_true(
+    approx(
+      streamed.device_drifts[0].drift.cusum,
+      batch.device_drifts[0].drift.cusum,
+      0.0001,
+    ),
+  )
+  @test.assert_eq(
+    streamed.device_drifts[0].windows.length(),
+    batch.device_drifts[0].windows.length(),
+  )
+}

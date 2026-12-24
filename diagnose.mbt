@@ -717,6 +717,37 @@ pub fn detect_drift(
   }
 }
 
+///|
+/// Window-level drill-down for one device: its own window series
+/// (aligned to the global window origin, empty windows kept) plus the
+/// same EWMA/CUSUM drift evidence computed on that series alone.
+/// This answers "which scanner is degrading" instead of only
+/// "the line as a whole is degrading": a healthy device diluted by a
+/// dirty neighbour no longer masks it, and a line-wide label problem
+/// shows up as every device drifting together rather than one outlier.
+#derive(Debug)
+pub(all) struct DeviceDrift {
+  device : String
+  total : Int32
+  failures : Int32
+  rate : Double
+  windows : Array[WindowStat]
+  drift : DriftAlert
+}
+
+///|
+/// Per-device drift drill-down for a batch of events, sorted by CUSUM
+/// evidence descending (EWMA, then failures, break ties), so the
+/// first entry is the device to inspect first. Events without a
+/// device id are ignored; untimed events count in total/failures but
+/// not in the window series.
+pub fn device_drifts(
+  events : Array[Event],
+  config : DiagnoseConfig,
+) -> Array[DeviceDrift] {
+  diagnose(events, config).device_drifts
+}
+
 // ---------- statistical inference ----------
 
 ///|
@@ -1209,6 +1240,7 @@ pub(all) struct Diagnosis {
   repeats : Array[RepeatParcel]
   windows : Array[WindowStat]
   drift : DriftAlert
+  device_drifts : Array[DeviceDrift]
   hypotheses : Array[Hypothesis]
   load : LoadBalance
   trend : TrendForecast
@@ -1218,7 +1250,8 @@ pub(all) struct Diagnosis {
 ///|
 /// Streaming diagnoser. Memory does not grow with the number of events:
 /// counters and per-device aggregates are O(devices), windows are
-/// O(timespan / window_secs), and the per-barcode table is capped at
+/// O(timespan / window_secs), per-device window series are
+/// O(devices * timespan / window_secs), and the per-barcode table is capped at
 /// `config.max_tracked_barcodes` with eviction of the entry with the
 /// fewest failures (oldest last failure breaks ties). Eviction can
 /// only lose repeat-parcel candidates, never corrupt the aggregates.
@@ -1238,6 +1271,8 @@ pub struct StreamDiagnoser {
   device_names : Array[String]
   device_totals : Array[Int32]
   device_failures : Array[Int32]
+  device_window_totals : Array[Array[Int32]]
+  device_window_failures : Array[Array[Int32]]
   mut window_origin : Int32
   window_totals : Array[Int32]
   window_failures : Array[Int32]
@@ -1261,6 +1296,8 @@ pub fn new_stream_diagnoser(config : DiagnoseConfig) -> StreamDiagnoser {
     device_names: [],
     device_totals: [],
     device_failures: [],
+    device_window_totals: [],
+    device_window_failures: [],
     window_origin: -1,
     window_totals: [],
     window_failures: [],
@@ -1296,22 +1333,25 @@ pub fn StreamDiagnoser::feed_event(self : StreamDiagnoser, ev : Event) -> Unit {
       self.invalid_barcode_failures += 1
     }
   }
+  let mut device_idx = -1
   if ev.device != "" {
-    let mut idx = -1
     for i, name in self.device_names {
       if name == ev.device {
-        idx = i
+        device_idx = i
         break
       }
     }
-    if idx < 0 {
+    if device_idx < 0 {
+      device_idx = self.device_names.length()
       self.device_names.push(ev.device)
       self.device_totals.push(1)
       self.device_failures.push(if ev.ok { 0 } else { 1 })
+      self.device_window_totals.push([])
+      self.device_window_failures.push([])
     } else {
-      self.device_totals[idx] += 1
+      self.device_totals[device_idx] += 1
       if !ev.ok {
-        self.device_failures[idx] += 1
+        self.device_failures[device_idx] += 1
       }
     }
   }
@@ -1330,6 +1370,18 @@ pub fn StreamDiagnoser::feed_event(self : StreamDiagnoser, ev : Event) -> Unit {
     self.window_totals[idx] += 1
     if !ev.ok {
       self.window_failures[idx] += 1
+    }
+    if device_idx >= 0 {
+      let totals = self.device_window_totals[device_idx]
+      let fails = self.device_window_failures[device_idx]
+      while totals.length() <= idx {
+        totals.push(0)
+        fails.push(0)
+      }
+      totals[idx] += 1
+      if !ev.ok {
+        fails[idx] += 1
+      }
     }
   }
   // Per-barcode table with capped size + eviction, hash-indexed.
@@ -1450,6 +1502,65 @@ pub fn StreamDiagnoser::finish(self : StreamDiagnoser) -> Diagnosis {
       },
     })
   }
+  // Window-level device drill-down, aligned to the global windows.
+  let device_drifts : Array[DeviceDrift] = []
+  for di, name in self.device_names {
+    let dev_windows : Array[WindowStat] = []
+    for wi in 0..<windows.length() {
+      let totals = self.device_window_totals[di]
+      let fails = self.device_window_failures[di]
+      let total = if wi < totals.length() { totals[wi] } else { 0 }
+      let failures = if wi < fails.length() { fails[wi] } else { 0 }
+      dev_windows.push({
+        index: wi,
+        start_ts: windows[wi].start_ts,
+        total,
+        failures,
+        rate: if total == 0 {
+          0.0
+        } else {
+          failures.to_double() / total.to_double()
+        },
+      })
+    }
+    let total = self.device_totals[di]
+    let failures = self.device_failures[di]
+    device_drifts.push({
+      device: name,
+      total,
+      failures,
+      rate: if total == 0 {
+        0.0
+      } else {
+        failures.to_double() / total.to_double()
+      },
+      windows: dev_windows,
+      drift: detect_drift(
+        dev_windows,
+        self.config.baseline_rate,
+        self.config.cusum_allowance,
+        self.config.cusum_threshold,
+        self.config.ewma_alpha,
+      ),
+    })
+  }
+  // Sort by drift evidence: CUSUM desc, EWMA desc, failures desc.
+  for i in 0..<device_drifts.length() {
+    for j in (i + 1)..<device_drifts.length() {
+      let a = device_drifts[i]
+      let b = device_drifts[j]
+      if b.drift.cusum > a.drift.cusum ||
+        (b.drift.cusum == a.drift.cusum && b.drift.ewma > a.drift.ewma) ||
+        (
+          b.drift.cusum == a.drift.cusum &&
+          b.drift.ewma == a.drift.ewma &&
+          b.failures > a.failures
+        ) {
+        device_drifts[i] = b
+        device_drifts[j] = a
+      }
+    }
+  }
   {
     total: self.total,
     failures: self.failures,
@@ -1474,6 +1585,7 @@ pub fn StreamDiagnoser::finish(self : StreamDiagnoser) -> Diagnosis {
       self.config.cusum_threshold,
       self.config.ewma_alpha,
     ),
+    device_drifts,
     hypotheses: hypotheses_from_features(self.features()),
     load: load_from_totals(self.device_names, self.device_totals),
     trend: forecast_trend(windows, self.config.alert_rate),
@@ -1527,6 +1639,19 @@ pub fn render_diagnosis(d : Diagnosis) -> String {
     lines.push(
       "CUSUM在第\{d.drift.window_index}个时间窗口越过阈值，疑似渐进退化或突发故障",
     )
+  }
+  if d.device_drifts.length() > 0 {
+    lines.push("设备下钻（窗口级，按漂移证据排序）:")
+    for dev in d.device_drifts {
+      let trigger = if dev.drift.triggered {
+        " 第\{dev.drift.window_index}窗口触发"
+      } else {
+        ""
+      }
+      lines.push(
+        "  \{dev.device} 总计\{dev.total} 失败\{dev.failures} 失败率\{pct(dev.rate)} EWMA=\{pct(dev.drift.ewma)} CUSUM=\{num2(dev.drift.cusum)} \{alert_label(dev.drift.level)}\{trigger}",
+      )
+    }
   }
   match d.trend.windows_to_threshold {
     Some(w) =>
@@ -1680,6 +1805,19 @@ pub fn render_diagnosis_json(d : Diagnosis) -> String {
     reps = reps +
       "{\"barcode\":\"\{json_escape(r.barcode)}\",\"failures\":\{r.failures},\"scans\":\{r.scans}}"
   }
+  let mut devs = ""
+  for i, dev in d.device_drifts {
+    if i > 0 {
+      devs = devs + ","
+    }
+    let dev_level = match dev.drift.level {
+      Normal => "normal"
+      Warning => "warning"
+      Critical => "critical"
+    }
+    devs = devs +
+      "{\"device\":\"\{json_escape(dev.device)}\",\"total\":\{dev.total},\"failures\":\{dev.failures},\"failure_rate\":\{num4(dev.rate)},\"level\":\"\{dev_level}\",\"triggered\":\{dev.drift.triggered},\"window_index\":\{dev.drift.window_index},\"ewma\":\{num4(dev.drift.ewma)},\"cusum\":\{num4(dev.drift.cusum)},\"peak_rate\":\{num4(dev.drift.peak_rate)}}"
+  }
   let level = match d.drift.level {
     Normal => "normal"
     Warning => "warning"
@@ -1689,7 +1827,7 @@ pub fn render_diagnosis_json(d : Diagnosis) -> String {
     Some(w) => num4(w)
     None => "null"
   }
-  "{\"total\":\{d.total},\"failures\":\{d.failures},\"malformed\":\{d.malformed},\"failure_rate\":\{num4(d.failure_rate)},\"ci95\":{\"low\":\{num4(d.ci.low)},\"high\":\{num4(d.ci.high)}},\"invalid_barcode_failures\":\{d.invalid_barcode_failures},\"drift\":{\"level\":\"\{level}\",\"triggered\":\{d.drift.triggered},\"window_index\":\{d.drift.window_index},\"ewma\":\{num4(d.drift.ewma)},\"cusum\":\{num4(d.drift.cusum)}},\"hypotheses\":[\{hyps}],\"quarantine\":[\{reps}],\"load\":{\"device_count\":\{d.load.device_count},\"normalized_entropy\":\{num4(d.load.normalized_entropy)},\"gini\":\{num4(d.load.gini)},\"max_device\":\"\{json_escape(d.load.max_device)}\",\"max_share\":\{num4(d.load.max_share)},\"overloaded\":\{d.load.overloaded}},\"trend\":{\"slope\":\{num4(d.trend.slope)},\"r_squared\":\{num4(d.trend.r_squared)},\"windows_to_threshold\":\{trend_windows}}}"
+  "{\"total\":\{d.total},\"failures\":\{d.failures},\"malformed\":\{d.malformed},\"failure_rate\":\{num4(d.failure_rate)},\"ci95\":{\"low\":\{num4(d.ci.low)},\"high\":\{num4(d.ci.high)}},\"invalid_barcode_failures\":\{d.invalid_barcode_failures},\"drift\":{\"level\":\"\{level}\",\"triggered\":\{d.drift.triggered},\"window_index\":\{d.drift.window_index},\"ewma\":\{num4(d.drift.ewma)},\"cusum\":\{num4(d.drift.cusum)}},\"device_drifts\":[\{devs}],\"hypotheses\":[\{hyps}],\"quarantine\":[\{reps}],\"load\":{\"device_count\":\{d.load.device_count},\"normalized_entropy\":\{num4(d.load.normalized_entropy)},\"gini\":\{num4(d.load.gini)},\"max_device\":\"\{json_escape(d.load.max_device)}\",\"max_share\":\{num4(d.load.max_share)},\"overloaded\":\{d.load.overloaded}},\"trend\":{\"slope\":\{num4(d.trend.slope)},\"r_squared\":\{num4(d.trend.r_squared)},\"windows_to_threshold\":\{trend_windows}}}"
 }
 
 ///|
@@ -1716,6 +1854,19 @@ pub fn render_diagnosis_markdown(d : Diagnosis) -> String {
     for i, h in d.hypotheses {
       text = text +
         "| \{i + 1} | \{root_cause_label(h.cause)} | \{num2(h.score)} | \{h.evidence} | \{h.action} |\n"
+    }
+  }
+  if d.device_drifts.length() > 0 {
+    text = text +
+      "\n## 设备下钻（窗口级，按漂移证据排序）\n\n| 设备 | 总计 | 失败 | 失败率 | EWMA | CUSUM | 等级 | 触发窗口 |\n|---|---|---|---|---|---|---|---|\n"
+    for dev in d.device_drifts {
+      let trigger = if dev.drift.triggered {
+        "\{dev.drift.window_index}"
+      } else {
+        "-"
+      }
+      text = text +
+        "| \{dev.device} | \{dev.total} | \{dev.failures} | \{pct(dev.rate)} | \{pct(dev.drift.ewma)} | \{num2(dev.drift.cusum)} | \{alert_label(dev.drift.level)} | \{trigger} |\n"
     }
   }
   text = text + "\n## 隔离复检名单\n\n"
