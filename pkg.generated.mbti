@@ -12,6 +12,8 @@ pub fn analyze(Array[String]) -> Report
 
 pub fn analyze_load(Array[Event]) -> LoadBalance
 
+pub fn calibrate_baseline(Array[Event], DiagnoseConfig) -> Calibration
+
 pub fn check_ean13(String) -> BarcodeStatus
 
 pub fn classify(String) -> Reason
@@ -53,6 +55,8 @@ pub fn parse_events(Array[String]) -> ParseResult
 pub fn reason_label(Reason) -> String
 
 pub fn render(Report) -> String
+
+pub fn render_calibration_record(Calibration) -> String
 
 pub fn render_diagnosis(Diagnosis) -> String
 
@@ -99,6 +103,20 @@ pub(all) enum BarcodeStatus {
   BadCheckDigit
   BadFormat
   NotEan13
+}
+
+#derive(@debug.Debug)
+pub(all) struct Calibration {
+  calibrated : Bool
+  config : DiagnoseConfig
+  sample_total : Int32
+  sample_failures : Int32
+  observed_rate : Double
+  ci : ConfidenceInterval
+  windows_used : Int32
+  peak_window_rate : Double
+  window_rate_stddev : Double
+  verdict : String
 }
 
 #derive(@debug.Debug)

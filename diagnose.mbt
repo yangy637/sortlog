@@ -1913,3 +1913,175 @@ pub fn render_diagnosis_markdown(d : Diagnosis) -> String {
     "\n## 负载均衡\n\n设备\{d.load.device_count}台，归一化熵\{num2(d.load.normalized_entropy)}，基尼系数\{num2(d.load.gini)}，最大负载\{d.load.max_device}占\{pct(d.load.max_share)}。\{d.load.advice}。\n"
   text
 }
+
+///|
+// ---------- parameter calibration from a healthy baseline shift ----------
+
+///|
+/// Result of calibrating drift parameters on a known-healthy shift.
+/// `calibrated` is false (and `config` is the untouched base config)
+/// when the sample is too small to trust or when the "baseline" shift
+/// itself looks faulty: calibrating on a faulty shift would normalise
+/// the fault and blind the CUSUM detector, so the engine refuses and
+/// says why in `verdict` instead of silently absorbing it.
+#derive(Debug)
+pub(all) struct Calibration {
+  calibrated : Bool
+  config : DiagnoseConfig
+  sample_total : Int32
+  sample_failures : Int32
+  observed_rate : Double
+  ci : ConfidenceInterval
+  windows_used : Int32
+  peak_window_rate : Double
+  window_rate_stddev : Double
+  verdict : String
+}
+
+///|
+fn clamp_range(x : Double, low : Double, high : Double) -> Double {
+  if x < low {
+    low
+  } else if x > high {
+    high
+  } else {
+    x
+  }
+}
+
+///|
+/// Calibrate `baseline_rate`, `cusum_allowance` and `cusum_threshold`
+/// from events of a shift known to be healthy (e.g. right after scanner
+/// cleaning, verified by hand). Other parameters are inherited from
+/// `base` unchanged.
+///
+/// Method, all deterministic:
+/// - baseline = observed failure rate, floored at 0.1% so a perfect
+///   shift does not make every later failure look like drift;
+/// - allowance = half the standard deviation of per-window failure
+///   rates, clamped to [0.5pp, 5pp]: ordinary window-to-window noise
+///   is absorbed, a persistent shift above it accumulates in CUSUM;
+/// - threshold = 4x allowance, clamped to [4pp, 25pp], so roughly four
+///   windows of allowance-sized excess are needed to trigger.
+///
+/// Refusals (config returned unchanged): fewer than 200 scans, fewer
+/// than 3 non-empty windows, or an observed rate above the base
+/// `alert_rate` — that shift is not a healthy baseline.
+pub fn calibrate_baseline(
+  events : Array[Event],
+  base : DiagnoseConfig,
+) -> Calibration {
+  let mut total = 0
+  let mut failures = 0
+  for ev in events {
+    total += 1
+    if !ev.ok {
+      failures += 1
+    }
+  }
+  let observed = if total == 0 {
+    0.0
+  } else {
+    failures.to_double() / total.to_double()
+  }
+  let ci = wilson_interval(failures, total, 1.96)
+  let windows = window_rates(events, base.window_secs)
+  let mut windows_used = 0
+  let mut peak = 0.0
+  let mut rate_sum = 0.0
+  for w in windows {
+    if w.total > 0 {
+      windows_used += 1
+      rate_sum += w.rate
+      peak = dmax(peak, w.rate)
+    }
+  }
+  let mut stddev = 0.0
+  if windows_used > 0 {
+    let mean = rate_sum / windows_used.to_double()
+    let mut sq = 0.0
+    for w in windows {
+      if w.total > 0 {
+        let diff = w.rate - mean
+        sq += diff * diff
+      }
+    }
+    stddev = @math.pow(sq / windows_used.to_double(), 0.5)
+  }
+  let refuse = fn(verdict : String) -> Calibration {
+    {
+      calibrated: false,
+      config: base,
+      sample_total: total,
+      sample_failures: failures,
+      observed_rate: observed,
+      ci,
+      windows_used,
+      peak_window_rate: peak,
+      window_rate_stddev: stddev,
+      verdict,
+    }
+  }
+  if total < 200 {
+    return refuse(
+      "样本不足（\{total}次扫描，至少需要200次），保持原参数不标定",
+    )
+  }
+  if windows_used < 3 {
+    return refuse(
+      "有效时间窗口不足（\{windows_used}个，至少需要3个），保持原参数不标定",
+    )
+  }
+  if observed > base.alert_rate {
+    return refuse(
+      "该班次失败率\{pct(observed)}已超过告警线\{pct(base.alert_rate)}，不像健康基线，拒绝标定以免把故障标成正常；先处置故障，再用健康班次标定",
+    )
+  }
+  let baseline = clamp_range(observed, 0.001, base.alert_rate)
+  let allowance = clamp_range(0.5 * stddev, 0.005, 0.05)
+  let threshold = clamp_range(4.0 * allowance, 0.04, 0.25)
+  {
+    calibrated: true,
+    config: {
+      ..base,
+      baseline_rate: baseline,
+      cusum_allowance: allowance,
+      cusum_threshold: threshold,
+    },
+    sample_total: total,
+    sample_failures: failures,
+    observed_rate: observed,
+    ci,
+    windows_used,
+    peak_window_rate: peak,
+    window_rate_stddev: stddev,
+    verdict: "已用健康班次标定：基线\{pct(baseline)}，CUSUM容忍量\{pct(allowance)}，触发阈值\{num2(threshold)}",
+  }
+}
+
+///|
+/// Render a calibration as a Markdown record for the shift logbook, so
+/// a later reader can see which sample produced the parameters in use
+/// (and whether calibration was refused, and why).
+pub fn render_calibration_record(cal : Calibration) -> String {
+  let mut text = "# sortlog 参数标定记录\n\n"
+  text = text + "| 项目 | 值 |\n|---|---|\n"
+  text = text +
+    "| 标定结果 | \{if cal.calibrated { "已标定" } else { "未标定（保持原参数）" }} |\n"
+  text = text + "| 样本扫描 | \{cal.sample_total} |\n"
+  text = text + "| 样本失败 | \{cal.sample_failures} |\n"
+  text = text + "| 样本失败率 | \{pct(cal.observed_rate)} |\n"
+  text = text +
+    "| 真实失败率95%置信区间 | \{pct(cal.ci.low)} ~ \{pct(cal.ci.high)} |\n"
+  text = text + "| 有效窗口 | \{cal.windows_used} |\n"
+  text = text + "| 峰值窗口失败率 | \{pct(cal.peak_window_rate)} |\n"
+  text = text +
+    "| 窗口失败率标准差 | \{pct(cal.window_rate_stddev)} |\n"
+  text = text + "| 基线 baseline_rate | \{pct(cal.config.baseline_rate)} |\n"
+  text = text +
+    "| CUSUM容忍量 cusum_allowance | \{pct(cal.config.cusum_allowance)} |\n"
+  text = text +
+    "| CUSUM阈值 cusum_threshold | \{num2(cal.config.cusum_threshold)} |\n"
+  text = text + "\n结论：\{cal.verdict}\n"
+  text
+}

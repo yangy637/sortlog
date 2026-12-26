@@ -14,7 +14,6 @@
 | 失败多少、哪类多 | ✅ | ✅ | ✅（兼容旧 API） |
 | 扫描头在慢慢变脏吗 | ❌ 单窗口阈值易漏检/误报 | 靠经验猜 | EWMA + CUSUM 漂移检测，附证据数值 |
 | 哪台设备在漂移 | ❌ 全线一个数 | 逐台翻日志 | 窗口级设备下钻：每台独立 EWMA/CUSUM，按证据排序 |
-| 哪台设备在漂移 | ❌ 全线一个数 | 逐台翻日志 | 窗口级设备下钻：每台独立 EWMA/CUSUM，按证据排序 |
 | 哪个包裹在回流 | ❌ | 逐条找条码 | 重复失败/短时回流自动出隔离名单 |
 | 根因是设备还是面单 | ❌ | 争论 | 四类根因证据评分排序 + 处置建议 |
 | 失败率可信吗、两班差异真吗 | ❌ | ❌ | Wilson 置信区间 + 两比例 z 检验 |
@@ -54,7 +53,7 @@ Wilson区间/z检验  趋势预测      负载熵/基尼 · EAN-13校验
 
 ```bash
 moon run cmd/main   # 内置样例：扫描头渐进脏污 + 重复失败包裹
-moon test           # 38 个测试
+moon test           # 40 个测试
 ```
 
 样例真实输出（本机实跑，未改动）：
@@ -166,11 +165,6 @@ ERR <错误码> <条码>                         旧格式：失败
   失败率/触发窗口，文本、Markdown、JSON 三种导出都有。健康设备
   不再稀释脏扫描头的信号；面单批次问题则表现为多台一起漂移，
   与单设备故障可区分。流式内存为 O(设备数×窗口数)，不随事件数膨胀。
-- **设备下钻**（`device_drifts`）：每台设备用与全线对齐的窗口序列
-  独立算 EWMA/CUSUM，按 CUSUM 证据降序排序，报告含每台总计/失败/
-  失败率/触发窗口，文本、Markdown、JSON 三种导出都有。健康设备
-  不再稀释脏扫描头的信号；面单批次问题则表现为多台一起漂移，
-  与单设备故障可区分。流式内存为 O(设备数×窗口数)，不随事件数膨胀。
 - **根因评分**（0~1，可解释，非黑箱）：设备集中度先按均匀基线
   归一化，集中度 = (HHI - 1/n) / (1 - 1/n)（n=有失败的设备数；
   失败均匀分布时为 0、全部集中一台时为 1）；单设备故障 =
@@ -196,6 +190,16 @@ ERR <错误码> <条码>                         旧格式：失败
   条码表上限 `max_tracked_barcodes`（默认 10000，哈希索引，满时淘汰
   失败最少者），淘汰只影响重复包裹候选，不污染聚合结果。
 
+- **参数标定**（`calibrate_baseline`）：用已知健康的班次日志（例如
+  刚清洁完扫描头、人工确认正常的一班）标定 `baseline_rate`、
+  `cusum_allowance` 与 `cusum_threshold`：基线取样本失败率（下限
+  0.1%），容忍量取窗口失败率标准差的一半（钳制 0.5–5 个百分点），
+  阈值取容忍量的 4 倍（钳制 0.04–0.25）。样本少于 200 次扫描、
+  有效窗口少于 3 个、或样本失败率已超过告警线时拒绝标定并说明
+  原因——拿故障班次标定会把故障标成正常、让漂移检测失明。
+  `render_calibration_record` 把样本量、置信区间、标定前后参数
+  渲染成 Markdown 标定记录，贴进交接班日志可追溯参数来源。
+
 参数表（`DiagnoseConfig`，`default_config()` 为起点，须现场标定）：
 
 | 参数 | 默认 | 含义 |
@@ -218,12 +222,12 @@ ERR <错误码> <条码>                         旧格式：失败
 
 诊断 API：`parse_event`、`parse_events`、`data_quality`、
 `check_ean13`、`ean13_check_digit`、`find_repeat_parcels`、
-`window_rates`、`detect_drift`、`device_drifts`、`device_drifts`、`wilson_interval`、`compare_rates`、
+`window_rates`、`detect_drift`、`device_drifts`、`wilson_interval`、`compare_rates`、
 `forecast_trend`、`analyze_load`、`diagnose_root_causes`、
 `default_config`、`diagnose`、`new_stream_diagnoser`
 （`feed_event`/`feed_line`/`finish`/`tracked_barcodes`）、
 `render_diagnosis`、`render_window_chart`、
-`render_diagnosis_markdown`、`render_diagnosis_json`、
+`render_diagnosis_markdown`、`render_diagnosis_json`、`calibrate_baseline`、`render_calibration_record`、
 `root_cause_label`、`root_cause_code`。
 
 ## 真实使用流程
@@ -242,11 +246,11 @@ moon fmt --check
 moon test
 ```
 
-38 个测试（黑盒 + 白盒）覆盖：四种格式解析与数据质量、EAN-13、
+40 个测试（黑盒 + 白盒）覆盖：四种格式解析与数据质量、EAN-13、
 重复包裹、窗口、漂移（渐进检出/稳定不误报）、Wilson/z 检验
 （小样本不显著）、趋势（上升预测/平坦不预测）、四类根因与
 均匀失败反例、负载均衡、设备下钻（漂移设备定位/无设备字段/流式一致）、
-流式与批量一致性、条码表淘汰上限、
+流式与批量一致性、条码表淘汰上限、参数标定（健康班次标定/小样本与故障班次拒绝标定）、
 空/单事件/全成功/全失败/同时间戳/倒序/超长行边界、
 12000 事件大批量。GitHub Actions CI 在 push/PR 时跑
 `moon check --deny-warn`、格式检查与 `moon test`。
@@ -258,7 +262,7 @@ moon test
 扁平对象子集（无转义/嵌套），CSV 不支持引号内逗号；EAN 仅校验
 13 位码；流式窗口以首个带时间戳事件为原点，严重乱序需先批量排序。
 
-路线图：用真实脱敏日志标定参数；支持更多设备日志方言；
+路线图：用真实脱敏日志完成一次现场标定并留记录（标定工具已备）；支持更多设备日志方言；
 发布到 mooncakes.io。
 
 ## 许可证与 AI 使用说明

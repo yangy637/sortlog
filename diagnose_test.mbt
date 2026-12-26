@@ -557,3 +557,87 @@ test "device drill-down streaming matches batch" {
     batch.device_drifts[0].windows.length(),
   )
 }
+
+///|
+test "calibration from a healthy baseline shift" {
+  let lines : Array[String] = []
+  let fails_per_window = [0, 4, 1, 5, 2, 0, 4, 1, 5, 2]
+  for w, fails in fails_per_window {
+    for i in 0..<100 {
+      if i < fails {
+        lines.push("@\{w * 60 + i % 60} SCAN-01 ERR E03 PKG-\{w}-\{i}")
+      } else {
+        lines.push("@\{w * 60 + i % 60} SCAN-01 OK PKG-\{w}-\{i}")
+      }
+    }
+  }
+  let events = @sortlog.parse_events(lines).events
+  let cal = @sortlog.calibrate_baseline(events, @sortlog.default_config())
+  assert_true(cal.calibrated)
+  @test.assert_eq(cal.sample_total, 1000)
+  @test.assert_eq(cal.sample_failures, 24)
+  @test.assert_eq(cal.windows_used, 10)
+  assert_true(approx(cal.observed_rate, 0.024, 0.0001))
+  assert_true(approx(cal.config.baseline_rate, 0.024, 0.0001))
+  assert_true(cal.config.cusum_allowance >= 0.005)
+  assert_true(cal.config.cusum_allowance <= 0.05)
+  assert_true(cal.config.cusum_threshold > cal.config.cusum_allowance)
+  // Untouched parameters are inherited from the base config.
+  @test.assert_eq(cal.config.window_secs, 60)
+  assert_true(approx(cal.config.alert_rate, 0.10, 0.0001))
+  let record = @sortlog.render_calibration_record(cal)
+  assert_true(record.contains("参数标定记录"))
+  assert_true(record.contains("已标定"))
+  assert_true(record.contains("baseline_rate"))
+  // The calibrated config still catches a later gradual degradation.
+  let later : Array[String] = []
+  for w in 0..<8 {
+    for i in 0..<100 {
+      if i < w * 2 {
+        later.push("@\{w * 60 + i % 60} SCAN-01 ERR E03 L-\{w}-\{i}")
+      } else {
+        later.push("@\{w * 60 + i % 60} SCAN-01 OK L-\{w}-\{i}")
+      }
+    }
+  }
+  let d = @sortlog.diagnose(@sortlog.parse_events(later).events, cal.config)
+  assert_true(d.drift.triggered)
+}
+
+///|
+test "calibration refuses small or faulty baseline samples" {
+  let small_lines : Array[String] = []
+  for i in 0..<50 {
+    small_lines.push("@\{i} SCAN-01 OK PKG-\{i}")
+  }
+  let small = @sortlog.calibrate_baseline(
+    @sortlog.parse_events(small_lines).events,
+    @sortlog.default_config(),
+  )
+  assert_true(!small.calibrated)
+  assert_true(small.verdict.contains("样本不足"))
+  assert_true(approx(small.config.baseline_rate, 0.02, 0.0001))
+  // A shift failing at 20% is not a healthy baseline: calibrating on
+  // it would normalise the fault, so it must be refused untouched.
+  let faulty_lines : Array[String] = []
+  for w in 0..<10 {
+    for i in 0..<100 {
+      if i < 20 {
+        faulty_lines.push("@\{w * 60 + i % 60} SCAN-01 ERR E03 F-\{w}-\{i}")
+      } else {
+        faulty_lines.push("@\{w * 60 + i % 60} SCAN-01 OK F-\{w}-\{i}")
+      }
+    }
+  }
+  let faulty = @sortlog.calibrate_baseline(
+    @sortlog.parse_events(faulty_lines).events,
+    @sortlog.default_config(),
+  )
+  assert_true(!faulty.calibrated)
+  assert_true(faulty.verdict.contains("拒绝标定"))
+  assert_true(approx(faulty.config.baseline_rate, 0.02, 0.0001))
+  assert_true(@sortlog.render_calibration_record(faulty).contains("未标定"))
+  let empty = @sortlog.calibrate_baseline([], @sortlog.default_config())
+  assert_true(!empty.calibrated)
+  @test.assert_eq(empty.sample_total, 0)
+}
