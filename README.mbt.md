@@ -6,7 +6,7 @@
 [![Tests](https://img.shields.io/badge/tests-82%20passing-brightgreen.svg)](#测试与-ci)
 [![Coverage](https://img.shields.io/badge/library%20coverage-95.2%25-brightgreen.svg)](#测试与-ci)
 
-[English README](README.en.md) · [在线演示](web/index.html) · [性能基准](docs/benchmarks.md)
+[English README](README.en.md) · [在线演示](https://yangy637.github.io/sortlog/web/) · [性能基准](docs/benchmarks.md)
 
 ## 目录
 
@@ -44,7 +44,7 @@
 脏污、单设备集中故障、均匀全线失败、重复包裹+坏标签四个场景，也可
 粘贴自己的日志诊断。克隆后直接用浏览器打开该文件即可；部署到
 GitHub Pages 的方法见 `web/README.md`（Pages 开启后地址为
-`https://yangy637.github.io/sortlog/web/`，未开启前请勿当作已上线链接）。
+`https://yangy637.github.io/sortlog/web/`，已上线）。
 演示页 JS 是核心规则的复刻，权威实现是本 MoonBit 库。
 
 命令行同样可直接诊断日志文件：
