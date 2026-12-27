@@ -49,6 +49,23 @@ Wilson区间/z检验  趋势预测      负载熵/基尼 · EAN-13校验
 清晰边界：只做扫码日志诊断这一件事；不连设备、不存个人信息、
 无外部依赖（仅 MoonBit core 的 math），全部算法确定性可复现。
 
+## 安装
+
+需要 MoonBit 工具链（moonc >= 1.0.0-rc3）。作为依赖加入已有模块：
+
+```bash
+moon add yangy637/sortlog
+```
+
+或克隆源码直接运行样例与测试：
+
+```bash
+git clone https://github.com/yangy637/sortlog.git
+cd sortlog
+moon run cmd/main
+moon test
+```
+
 ## 快速开始
 
 ```bash
@@ -253,7 +270,7 @@ moon test
 流式与批量一致性、条码表淘汰上限、参数标定（健康班次标定/小样本与故障班次拒绝标定）、
 空/单事件/全成功/全失败/同时间戳/倒序/超长行边界、
 12000 事件大批量。GitHub Actions CI 在 push/PR 时跑
-`moon check --deny-warn`、格式检查与 `moon test`。
+`moon check --deny-warn`、`moon build`、格式检查与 `moon test`（含 `--release`）。
 
 ## 局限与路线图
 
