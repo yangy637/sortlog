@@ -20,6 +20,8 @@ pub fn classify(String) -> Reason
 
 pub fn compare_rates(Int32, Int32, Int32, Int32) -> RateComparison
 
+pub fn compare_shifts(Diagnosis, Diagnosis) -> ShiftComparison
+
 pub fn data_quality(ParseResult) -> DataQuality
 
 pub fn default_config() -> DiagnoseConfig
@@ -27,6 +29,8 @@ pub fn default_config() -> DiagnoseConfig
 pub fn detect_drift(Array[WindowStat], Double, Double, Double, Double) -> DriftAlert
 
 pub fn device_drifts(Array[Event], DiagnoseConfig) -> Array[DeviceDrift]
+
+pub fn device_health_score(DeviceDrift) -> Double
 
 pub fn diagnose(Array[Event], DiagnoseConfig) -> Diagnosis
 
@@ -63,6 +67,10 @@ pub fn render_diagnosis(Diagnosis) -> String
 pub fn render_diagnosis_json(Diagnosis) -> String
 
 pub fn render_diagnosis_markdown(Diagnosis) -> String
+
+pub fn render_shift_comparison(ShiftComparison) -> String
+
+pub fn render_shift_comparison_json(ShiftComparison) -> String
 
 pub fn render_window_chart(Array[WindowStat]) -> String
 
@@ -141,6 +149,24 @@ pub(all) struct DeviceDrift {
   rate : Double
   windows : Array[WindowStat]
   drift : DriftAlert
+}
+
+#derive(@debug.Debug)
+pub(all) struct DeviceShiftDelta {
+  device : String
+  present_a : Bool
+  present_b : Bool
+  total_a : Int32
+  failures_a : Int32
+  rate_a : Double
+  score_a : Double
+  total_b : Int32
+  failures_b : Int32
+  rate_b : Double
+  score_b : Double
+  rate_delta : Double
+  score_delta : Double
+  significant : Bool
 }
 
 #derive(@debug.Debug)
@@ -269,6 +295,28 @@ pub(all) enum RootCause {
   SystemicProblem
 }
 
+#derive(@debug.Debug)
+pub(all) struct ShiftComparison {
+  total_a : Int32
+  failures_a : Int32
+  rate_a : Double
+  total_b : Int32
+  failures_b : Int32
+  rate_b : Double
+  rate_delta : Double
+  z : Double
+  significant : Bool
+  verdict : String
+  devices : Array[DeviceShiftDelta]
+  top_cause_a : String
+  top_cause_b : String
+  cause_changed : Bool
+  repeats_a : Int32
+  repeats_b : Int32
+  invalid_barcode_a : Int32
+  invalid_barcode_b : Int32
+}
+
 pub struct StreamDiagnoser {
   config : DiagnoseConfig
   mut total : Int32
@@ -290,6 +338,10 @@ pub struct StreamDiagnoser {
   window_failures : Array[Int32]
   barcode_stats : Array[BarcodeStat]
   barcode_buckets : Array[Array[Int32]]
+  heap_failures : Array[Int32]
+  heap_ts : Array[Int32]
+  heap_idx : Array[Int32]
+  heap_barcodes : Array[String]
 }
 pub fn StreamDiagnoser::feed_event(Self, Event) -> Unit
 pub fn StreamDiagnoser::feed_line(Self, String) -> Bool

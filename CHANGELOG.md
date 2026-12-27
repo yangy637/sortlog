@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.0 — 2026-12-27
+
+第二波实质提升：
+- 新功能多班次对比 `compare_shifts`（`compare.mbt`）：显著性结论
+  （改善/恶化/无显著变化/数据不足）、逐台设备健康评分与变化、
+  新增/消失设备点名、根因变化；文本+JSON 导出，CLI `--compare`。
+- 测试 73 → 82：班次对比 7 个用例、CLI compare 解析用例、条码淘汰堆回归用例。
+- 性能基准 `bench/gen_and_bench.py` + `docs/benchmarks.md` 实测表。
+- 覆盖率进 CI（Ubuntu 摘要步骤）；库行覆盖率 95.2%（846/889）。
+- 英文 `README.en.md` 完整版，中文 README 顶部双语链接。
+- 仓库规范：CONTRIBUTING / SECURITY / CODE_OF_CONDUCT、Issue 与
+  PR 模板；`docs/pages.md` Pages 部署说明（未开启，不写假活链接）。
 ## 0.5.0 — 2026-12-27
 
 验收冲刺（实质提升，非凑行数）：

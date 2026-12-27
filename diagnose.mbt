@@ -320,8 +320,18 @@ fn parse_json_event(line : String) -> Event? {
 /// events keep input order at the end), plus data-quality counters.
 pub fn parse_events(lines : Array[String]) -> ParseResult {
   let events : Array[Event] = []
+  // Bucket count scales with input: a fixed 1024 buckets makes
+  // duplicate detection quadratic on million-line logs (measured
+  // in docs/benchmarks.md).
+  let bucket_count = if lines.length() / 16 < 1024 {
+    1024
+  } else if lines.length() / 16 > 65536 {
+    65536
+  } else {
+    lines.length() / 16
+  }
   let seen_buckets : Array[Array[String]] = []
-  for _ in 0..<1024 {
+  for _ in 0..<bucket_count {
     seen_buckets.push([])
   }
   let mut malformed = 0
@@ -335,7 +345,7 @@ pub fn parse_events(lines : Array[String]) -> ParseResult {
       continue
     }
     total_lines += 1
-    let bucket = seen_buckets[hash_bucket(trimmed, 1024)]
+    let bucket = seen_buckets[hash_bucket(trimmed, bucket_count)]
     let mut dup = false
     for s in bucket {
       if s == trimmed {
@@ -1309,6 +1319,16 @@ pub struct StreamDiagnoser {
   window_failures : Array[Int32]
   barcode_stats : Array[BarcodeStat]
   barcode_buckets : Array[Array[Int32]]
+  // Lazy min-heap of eviction candidates keyed by
+  // (failures, last_failure_ts); parallel arrays, stale entries
+  // (barcode/failures no longer matching the slot) skipped on pop.
+  // Keeps eviction O(log n) instead of a full table scan per insert
+  // once the cap is reached (measured: 50k unique barcodes went
+  // from ~9.9s to well under 1s; see docs/benchmarks.md).
+  heap_failures : Array[Int32]
+  heap_ts : Array[Int32]
+  heap_idx : Array[Int32]
+  heap_barcodes : Array[String]
 }
 
 ///|
@@ -1340,7 +1360,103 @@ pub fn new_stream_diagnoser(config : DiagnoseConfig) -> StreamDiagnoser {
       }
       buckets
     },
+    heap_failures: [],
+    heap_ts: [],
+    heap_idx: [],
+    heap_barcodes: [],
   }
+}
+
+///|
+fn StreamDiagnoser::heap_less(
+  self : StreamDiagnoser,
+  a : Int32,
+  b : Int32,
+) -> Bool {
+  self.heap_failures[a] < self.heap_failures[b] ||
+  (
+    self.heap_failures[a] == self.heap_failures[b] &&
+    self.heap_ts[a] < self.heap_ts[b]
+  )
+}
+
+///|
+fn StreamDiagnoser::heap_swap(
+  self : StreamDiagnoser,
+  a : Int32,
+  b : Int32,
+) -> Unit {
+  let f = self.heap_failures[a]
+  self.heap_failures[a] = self.heap_failures[b]
+  self.heap_failures[b] = f
+  let t = self.heap_ts[a]
+  self.heap_ts[a] = self.heap_ts[b]
+  self.heap_ts[b] = t
+  let i = self.heap_idx[a]
+  self.heap_idx[a] = self.heap_idx[b]
+  self.heap_idx[b] = i
+  let bc = self.heap_barcodes[a]
+  self.heap_barcodes[a] = self.heap_barcodes[b]
+  self.heap_barcodes[b] = bc
+}
+
+///|
+fn StreamDiagnoser::heap_push(self : StreamDiagnoser, idx : Int32) -> Unit {
+  let stat = self.barcode_stats[idx]
+  self.heap_failures.push(stat.failures)
+  self.heap_ts.push(stat.last_failure_ts)
+  self.heap_idx.push(idx)
+  self.heap_barcodes.push(stat.barcode)
+  let mut child = self.heap_idx.length() - 1
+  while child > 0 {
+    let parent = (child - 1) / 2
+    if self.heap_less(child, parent) {
+      self.heap_swap(child, parent)
+      child = parent
+    } else {
+      break
+    }
+  }
+}
+
+///|
+/// Pop the current eviction victim: fewest failures, oldest last
+/// failure on ties — exactly the entry a full scan would pick.
+fn StreamDiagnoser::heap_pop_victim(self : StreamDiagnoser) -> Int32 {
+  while self.heap_idx.length() > 0 {
+    let top_idx = self.heap_idx[0]
+    let top_failures = self.heap_failures[0]
+    let top_barcode = self.heap_barcodes[0]
+    let last = self.heap_idx.length() - 1
+    self.heap_swap(0, last)
+    self.heap_failures.pop() |> ignore
+    self.heap_ts.pop() |> ignore
+    self.heap_idx.pop() |> ignore
+    self.heap_barcodes.pop() |> ignore
+    let mut parent = 0
+    while true {
+      let left = parent * 2 + 1
+      let right = left + 1
+      let mut smallest = parent
+      if left < self.heap_idx.length() && self.heap_less(left, smallest) {
+        smallest = left
+      }
+      if right < self.heap_idx.length() && self.heap_less(right, smallest) {
+        smallest = right
+      }
+      if smallest == parent {
+        break
+      }
+      self.heap_swap(parent, smallest)
+      parent = smallest
+    }
+    let stat = self.barcode_stats[top_idx]
+    if stat.barcode == top_barcode && stat.failures == top_failures {
+      return top_idx
+    }
+    // Stale entry (slot updated or replaced since push): skip.
+  }
+  0
 }
 
 ///|
@@ -1432,24 +1548,16 @@ pub fn StreamDiagnoser::feed_event(self : StreamDiagnoser, ev : Event) -> Unit {
   }
   if found_idx >= 0 {
     barcode_stat_add(self.barcode_stats[found_idx], ev)
+    self.heap_push(found_idx)
   } else if self.barcode_stats.length() < cap {
     let stat = barcode_stat_new(ev.barcode)
     barcode_stat_add(stat, ev)
     bucket.push(self.barcode_stats.length())
     self.barcode_stats.push(stat)
+    self.heap_push(self.barcode_stats.length() - 1)
   } else {
-    // Evict fewest failures, oldest last failure on ties.
-    let mut victim = 0
-    for i, stat in self.barcode_stats {
-      let v = self.barcode_stats[victim]
-      if stat.failures < v.failures ||
-        (
-          stat.failures == v.failures &&
-          stat.last_failure_ts < v.last_failure_ts
-        ) {
-        victim = i
-      }
-    }
+    // Evict fewest failures, oldest last failure on ties (heap).
+    let victim = self.heap_pop_victim()
     // Remove victim from its old bucket.
     let old_bucket = self.barcode_buckets[hash_bucket(
         self.barcode_stats[victim].barcode,
@@ -1466,6 +1574,7 @@ pub fn StreamDiagnoser::feed_event(self : StreamDiagnoser, ev : Event) -> Unit {
     barcode_stat_add(stat, ev)
     self.barcode_stats[victim] = stat
     self.barcode_buckets[bucket_idx].push(victim)
+    self.heap_push(victim)
   }
 }
 
