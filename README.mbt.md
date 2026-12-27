@@ -1,5 +1,20 @@
 # sortlog — 分拣扫码故障诊断引擎
 
+[![CI](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml/badge.svg)](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![MoonBit](https://img.shields.io/badge/MoonBit-moonc%20%3E%3D%201.0.0--rc3-orange.svg)](https://www.moonbitlang.com)
+[![Tests](https://img.shields.io/badge/tests-73%20passing-brightgreen.svg)](#测试与-ci)
+[![Coverage](https://img.shields.io/badge/library%20coverage-96.0%25-brightgreen.svg)](#测试与-ci)
+
+## 目录
+
+- [与纯统计 / 人工排查的区别](#与纯统计--人工排查的区别)
+- [在线演示](#在线演示)
+- [架构](#架构) · [安装](#安装) · [快速开始](#快速开始) · [日志格式](#日志格式)
+- [算法原理与参数](#算法原理与参数) · [API 一览](#api-一览)
+- [真实使用流程](#真实使用流程) · [测试与 CI](#测试与-ci)
+- [深入文档](#深入文档) · [FAQ](#faq) · [局限与路线图](#局限与路线图)
+
 **一句话价值：把分拣扫码日志从"失败计数"变成"故障诊断"——哪台扫描头在渐进退化、哪个包裹该隔离、根因更像设备还是面单，一份报告说清，并给出处置清单。**
 
 用 MoonBit 编写的开源库。参赛者在邮政分拣中心实习，扫码失败天天发生，
@@ -21,6 +36,23 @@
 | 分拣口负载均衡吗 | ❌ | ❌ | 熵 + 基尼系数 + 分流建议 |
 | 条码本身印错了吗 | ❌ | ❌ | EAN-13 校验位验证，区分面单与设备问题 |
 
+## 在线演示
+
+`web/index.html` 是单文件静态演示页（无外部依赖）：内置扫描头渐进
+脏污、单设备集中故障、均匀全线失败、重复包裹+坏标签四个场景，也可
+粘贴自己的日志诊断。克隆后直接用浏览器打开该文件即可；部署到
+GitHub Pages 的方法见 `web/README.md`（Pages 开启后地址为
+`https://yangy637.github.io/sortlog/web/`，未开启前请勿当作已上线链接）。
+演示页 JS 是核心规则的复刻，权威实现是本 MoonBit 库。
+
+命令行同样可直接诊断日志文件：
+
+```bash
+moon run cmd/main -- examples/uniform_failure.log
+moon run cmd/main -- --json examples/label_problem.log
+moon run cmd/main -- --help
+```
+
 ## 架构
 
 ```
@@ -36,7 +68,6 @@
    ┌───────────────┼────────────────┐
    ▼               ▼                ▼
 重复包裹隔离   EWMA+CUSUM漂移    根因证据评分
-设备下钻（每台独立窗口序列，按CUSUM排序定位漂移设备）
 设备下钻（每台独立窗口序列，按CUSUM排序定位漂移设备）
 Wilson区间/z检验  趋势预测      负载熵/基尼 · EAN-13校验
                    │
@@ -70,7 +101,7 @@ moon test
 
 ```bash
 moon run cmd/main   # 内置样例：扫描头渐进脏污 + 重复失败包裹
-moon test           # 40 个测试
+moon test           # 73 个测试
 ```
 
 样例真实输出（本机实跑，未改动）：
@@ -96,10 +127,10 @@ CUSUM在第3个时间窗口越过阈值，疑似渐进退化或突发故障
     证据: 整体失败率 14.6%，失败时间聚集度(最忙窗口占比) 15.5%，无单一主导原因(最高原因占比 93.0%)
     处置: 全线排查：电源/网络/上游供件与多设备状态一起查
   面单批次问题（条码印刷/破损） 评分0.05
-    证据: 条码破损(E01)占失败 7.0%，其中校验位无效条码占失败 2.8%，失败在设备间分散度 2.8%
+    证据: 条码破损(E01)占失败 7.0%，其中校验位无效条码占失败 2.8%，失败在设备间分散度 8.3%
     处置: 抽查该批面单印刷质量，问题包裹换面单后复检
   上件姿态问题（摆正/上件培训） 评分0.00
-    证据: 姿态不正(E02)占失败 0.0%，失败在设备间分散度 2.8%
+    证据: 姿态不正(E02)占失败 0.0%，失败在设备间分散度 8.3%
     处置: 检查上件环节摆正与皮带姿态，必要时培训上件人员
 需隔离复检的重复失败包裹:
   6901234567892 失败3次/共扫描3次
@@ -263,14 +294,44 @@ moon fmt --check
 moon test
 ```
 
-40 个测试（黑盒 + 白盒）覆盖：四种格式解析与数据质量、EAN-13、
+73 个测试（黑盒 + 白盒，wasm/wasm-gc/js/native 四目标全过）覆盖：四种格式解析与数据质量、EAN-13、
 重复包裹、窗口、漂移（渐进检出/稳定不误报）、Wilson/z 检验
 （小样本不显著）、趋势（上升预测/平坦不预测）、四类根因与
 均匀失败反例、负载均衡、设备下钻（漂移设备定位/无设备字段/流式一致）、
 流式与批量一致性、条码表淘汰上限、参数标定（健康班次标定/小样本与故障班次拒绝标定）、
 空/单事件/全成功/全失败/同时间戳/倒序/超长行边界、
-12000 事件大批量。GitHub Actions CI 在 push/PR 时跑
+12000 事件大批量；另有 `edge_test.mbt` 29 个退化用例（三设备均匀/
+近均匀不误判、99/1 极端倾斜、重复包裹 2/3 次与 300s/301s 边界、
+EAN-13 边界、CSV/JSONL 畸形、窗口整分钟边界、Wilson n=0、配置极端）
+与 CLI 参数解析测试。行覆盖率（`moon coverage analyze`）：库代码
+714/744 = 96.0%（sortlog.mbt 92.2%、diagnose.mbt 96.4%）。GitHub Actions CI 在 push/PR 时跑
 `moon check --deny-warn`、`moon build`、格式检查与 `moon test`（含 `--release`）。
+
+## 深入文档
+
+- [docs/architecture.md](docs/architecture.md) — 模块、数据流、复杂度、流式一致性
+- [docs/algorithms.md](docs/algorithms.md) — 公式与默认参数全表
+- [docs/calibration.md](docs/calibration.md) — 现场参数标定流程
+- [docs/limitations-roadmap.md](docs/limitations-roadmap.md) — 局限与路线图（详版）
+- [examples/](examples/README.md) — 五个场景样例日志与预期输出
+
+## FAQ
+
+**均匀失败会不会误判成某台设备坏了？** 不会。集中度用均匀基线
+归一化 `(HHI-1/n)/(1-1/n)`，失败均匀分布时单设备评分归零，报告
+明确提示不要只查一台（有反例测试与演示场景）。
+
+**没有时间戳/设备字段的旧日志能用吗？** 能。旧格式计入全部计数与
+根因评分，只是窗口漂移/趋势需要真实时间戳。
+
+**阈值是拍脑袋的吗？** 默认值有出处（见 docs/algorithms.md），且
+可用 `calibrate_baseline` 用健康班次日志标定并留记录。
+
+**能实时用吗？** 能。`StreamDiagnoser` 逐条喂入、内存有界，批量
+`diagnose` 即逐条喂流式，两者结果一致（有测试锁定）。
+
+**报告能进工单系统吗？** 能。文本、Markdown、JSON 三种导出，
+CLI `--json` 直接输出 JSON。
 
 ## 局限与路线图
 

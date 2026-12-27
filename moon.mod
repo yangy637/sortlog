@@ -11,7 +11,7 @@
 
 name = "yangy637/sortlog"
 
-version = "0.4.1"
+version = "0.5.0"
 
 readme = "README.mbt.md"
 
