@@ -48,3 +48,11 @@ jobs:
       - name: moon test --release
         run: |
           moon test --target all --release
+
+      - name: coverage summary (ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          moon coverage analyze > coverage.txt 2>&1 || true
+          tail -1 coverage.txt
+          moon coverage report -f summary $(find _build -name '*.trace.source') || true
