@@ -1,10 +1,98 @@
 ///|
-/// Demo entry point: build a deterministic sample shift in which
-/// scanner SCAN-01 gradually dirties (E03 failures grow window by
-/// window), one parcel keeps failing and recirculating, and a couple
-/// of labels carry an invalid EAN-13 check digit. Then run the full
-/// diagnosis and print the report. Run with `moon run cmd/main`.
-fn main {
+/// Command-line entry point for the sortlog diagnosis engine.
+///
+/// Usage:
+///   moon run cmd/main                  sample shift, text report
+///   moon run cmd/main -- --sample      same as no arguments
+///   moon run cmd/main -- --json        sample shift, JSON report
+///   moon run cmd/main -- <log-file>    diagnose a log file (text)
+///   moon run cmd/main -- --json <log-file>
+///                                      diagnose a log file (JSON)
+///   moon run cmd/main -- --help        print usage
+///
+/// Log files hold one scan event per line in any format the library
+/// parses (legacy / extended / CSV / JSONL, mixed is fine).
+/// Reading files needs `@moonbitlang/core/async/fs`, which exists on
+/// the wasm and native targets; on js / wasm-gc the sample, --json
+/// and --help modes still work and a file argument reports that the
+/// target cannot read files instead of failing obscurely.
+
+///|
+/// What the command line asked for. `Bool` is the --json flag.
+enum Cli {
+  Help
+  Sample(Bool)
+  LogFile(String, Bool)
+  Bad(String)
+}
+
+///|
+fn usage() -> String {
+  "sortlog 分拣扫码故障诊断\n" +
+  "用法:\n" +
+  "  moon run cmd/main                    样例班次诊断（文本报告）\n" +
+  "  moon run cmd/main -- --sample        同上\n" +
+  "  moon run cmd/main -- --json          样例班次诊断（JSON报告）\n" +
+  "  moon run cmd/main -- <日志文件>      诊断日志文件（文本报告）\n" +
+  "  moon run cmd/main -- --json <日志文件>  诊断日志文件（JSON报告）\n" +
+  "  moon run cmd/main -- --help          显示本说明\n" +
+  "日志每行一条扫码事件，支持 legacy / extended(@时间 设备) / CSV / JSONL 格式，可混排。"
+}
+
+///|
+fn ends_with(text : String, suffix : String) -> Bool {
+  text.length() >= suffix.length() &&
+  text[text.length() - suffix.length():].to_owned() == suffix
+}
+
+///|
+/// Parse `@env.args()`. The first entry is the executable (on JS it
+/// is the Node binary and the script path follows), so launcher
+/// entries are skipped before looking at real arguments.
+fn parse_cli(args : Array[String]) -> Cli {
+  let mut i = 1
+  if i < args.length() && ends_with(args[i], ".js") {
+    i += 1
+  }
+  let mut json = false
+  let mut sample = false
+  let mut file : String? = None
+  while i < args.length() {
+    let arg = args[i]
+    i += 1
+    match arg {
+      "--help" | "-h" => return Help
+      "--json" => json = true
+      "--sample" => sample = true
+      "--" => ()
+      _ =>
+        if arg.has_prefix("-") {
+          return Bad("未知参数: \{arg}")
+        } else {
+          match file {
+            Some(_) => return Bad("只能指定一个日志文件")
+            None => file = Some(arg)
+          }
+        }
+    }
+  }
+  match file {
+    Some(path) =>
+      if sample {
+        Bad("--sample 不能与日志文件同时使用")
+      } else {
+        LogFile(path, json)
+      }
+    None => Sample(json)
+  }
+}
+
+///|
+/// The deterministic sample shift: scanner SCAN-01 gradually dirties
+/// (E03 failures grow window by window), one parcel keeps failing
+/// and recirculating, and a couple of labels carry an invalid
+/// EAN-13 check digit.
+fn sample_lines() -> Array[String] {
   let lines : Array[String] = []
   let mut seq = 0
   for w in 0..<12 {
@@ -33,10 +121,102 @@ fn main {
   // Two failures whose barcode check digit is invalid (label problem).
   lines.push("@200 SCAN-02 ERR E01 6901234567893")
   lines.push("@260 SCAN-03 ERR E01 6901234567893")
+  lines
+}
+
+///|
+/// Diagnose raw log lines. The batch API takes parsed events, so the
+/// malformed-line count from parsing is folded back into the report
+/// instead of being lost.
+fn diagnose_lines(lines : Array[String]) -> @sortlog.Diagnosis {
   let parsed = @sortlog.parse_events(lines)
   let diagnosis = @sortlog.diagnose(parsed.events, @sortlog.default_config())
-  println(
+  { ..diagnosis, malformed: parsed.malformed, }
+}
+
+///|
+fn print_report(lines : Array[String], json : Bool, header : String) -> Unit {
+  let diagnosis = diagnose_lines(lines)
+  if json {
+    println(@sortlog.render_diagnosis_json(diagnosis))
+  } else {
+    println(header)
+    println(@sortlog.render_diagnosis(diagnosis))
+  }
+}
+
+///|
+fn run_sample(json : Bool) -> Unit {
+  print_report(
+    sample_lines(),
+    json,
     "样例: 12个1分钟窗口, SCAN-01扫描头渐进脏污 + 重复失败包裹",
   )
-  println(@sortlog.render_diagnosis(diagnosis))
+}
+
+///|
+/// Read a whole log file as text, or None when it does not exist or
+/// is not a regular file. Only wasm/native have async file IO.
+#cfg(any(target="native", target="wasm"))
+async fn read_log_file(path : String) -> String? {
+  if !@fs.exists(path) {
+    return None
+  }
+  match @fs.kind(path) {
+    Regular | SymLink => Some(@fs.read_text(path))
+    _ => None
+  }
+}
+
+///|
+#cfg(any(target="native", target="wasm"))
+async fn main {
+  match parse_cli(@env.args()) {
+    Help => println(usage())
+    Sample(json) => run_sample(json)
+    Bad(message) => {
+      println("错误: \{message}")
+      println(usage())
+      @env.exit(2)
+    }
+    LogFile(path, json) =>
+      match read_log_file(path) {
+        Some(content) => {
+          let lines : Array[String] = []
+          for line in content.split("\n") {
+            lines.push(line.to_owned())
+          }
+          print_report(lines, json, "文件: \{path}")
+        }
+        None => {
+          println(
+            "错误: 无法读取日志文件: \{path}（不存在或不是普通文件）",
+          )
+          @env.exit(1)
+        }
+      }
+  }
+}
+
+///|
+/// js / wasm-gc have no file IO in the standard library, so only the
+/// sample / --json / --help modes run there.
+#cfg(any(target="js", target="wasm-gc"))
+fn main {
+  match parse_cli(@env.args()) {
+    Help => println(usage())
+    Sample(json) => run_sample(json)
+    Bad(message) => {
+      println("错误: \{message}")
+      println(usage())
+      @env.exit(2)
+    }
+    LogFile(path, json) => {
+      ignore(json)
+      println(
+        "错误: 当前目标（js/wasm-gc）不支持读文件，无法诊断 \{path}；请用 wasm 或 native 目标运行，如 moon run cmd/main -- \{path}",
+      )
+      @env.exit(1)
+    }
+  }
 }

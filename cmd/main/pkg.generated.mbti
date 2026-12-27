@@ -6,6 +6,7 @@ package "yangy637/sortlog/cmd/main"
 // Errors
 
 // Types and methods
+type Cli
 
 // Type aliases
 

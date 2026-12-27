@@ -1,5 +1,15 @@
 import {
   "yangy637/sortlog",
+  "moonbitlang/core/env",
 }
+
+#cfg(any(target="native", target="wasm"))
+import {
+  "moonbitlang/core/async/fs",
+}
+
+import {
+  "moonbitlang/core/test",
+} for "wbtest"
 
 pkgtype(kind: "executable")
