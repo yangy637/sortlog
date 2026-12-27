@@ -35,6 +35,9 @@ jobs:
       - name: moon check
         run: moon check --deny-warn
 
+      - name: moon build
+        run: moon build
+
       - name: format check
         run: moon fmt --check
 
