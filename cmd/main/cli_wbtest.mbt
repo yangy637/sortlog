@@ -90,3 +90,23 @@ test "cli sample shift shape and malformed folding" {
   assert_true(!ends_with("shift.log", ".js"))
   assert_true(!ends_with("js", ".js"))
 }
+
+///|
+test "cli parse compare modes" {
+  match parse_cli(["main.wasm", "--compare", "a.log", "b.log"]) {
+    Compare("a.log", "b.log", false) => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--json", "--compare", "a.log", "b.log"]) {
+    Compare("a.log", "b.log", true) => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--compare", "a.log"]) {
+    Bad(_) => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "a.log", "b.log"]) {
+    Bad(_) => ()
+    _ => assert_true(false)
+  }
+}

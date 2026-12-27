@@ -23,6 +23,7 @@ enum Cli {
   Help
   Sample(Bool)
   LogFile(String, Bool)
+  Compare(String, String, Bool)
   Bad(String)
 }
 
@@ -35,6 +36,10 @@ fn usage() -> String {
   "  moon run cmd/main -- --json          样例班次诊断（JSON报告）\n" +
   "  moon run cmd/main -- <日志文件>      诊断日志文件（文本报告）\n" +
   "  moon run cmd/main -- --json <日志文件>  诊断日志文件（JSON报告）\n" +
+  "  moon run cmd/main -- --compare A.log B.log\n" +
+  "                                       对比两班日志（A上一班 B本班）\n" +
+  "  moon run cmd/main -- --json --compare A.log B.log\n" +
+  "                                       班次对比（JSON）\n" +
   "  moon run cmd/main -- --help          显示本说明\n" +
   "日志每行一条扫码事件，支持 legacy / extended(@时间 设备) / CSV / JSONL 格式，可混排。"
 }
@@ -56,7 +61,9 @@ fn parse_cli(args : Array[String]) -> Cli {
   }
   let mut json = false
   let mut sample = false
+  let mut compare = false
   let mut file : String? = None
+  let mut file2 : String? = None
   while i < args.length() {
     let arg = args[i]
     i += 1
@@ -64,26 +71,43 @@ fn parse_cli(args : Array[String]) -> Cli {
       "--help" | "-h" => return Help
       "--json" => json = true
       "--sample" => sample = true
+      "--compare" => compare = true
       "--" => ()
       _ =>
         if arg.has_prefix("-") {
           return Bad("未知参数: \{arg}")
         } else {
-          match file {
-            Some(_) => return Bad("只能指定一个日志文件")
-            None => file = Some(arg)
+          match (file, file2) {
+            (None, _) => file = Some(arg)
+            (Some(_), None) => file2 = Some(arg)
+            _ => return Bad("最多指定两个日志文件（--compare）")
           }
         }
     }
   }
-  match file {
-    Some(path) =>
+  match (file, file2) {
+    (Some(a), Some(b)) =>
       if sample {
         Bad("--sample 不能与日志文件同时使用")
+      } else if compare {
+        Compare(a, b, json)
+      } else {
+        Bad("两个日志文件需要 --compare")
+      }
+    (Some(path), None) =>
+      if sample {
+        Bad("--sample 不能与日志文件同时使用")
+      } else if compare {
+        Bad("--compare 需要两个日志文件（A上一班 B本班）")
       } else {
         LogFile(path, json)
       }
-    None => Sample(json)
+    (None, _) =>
+      if compare {
+        Bad("--compare 需要两个日志文件（A上一班 B本班）")
+      } else {
+        Sample(json)
+      }
   }
 }
 
@@ -146,6 +170,32 @@ fn print_report(lines : Array[String], json : Bool, header : String) -> Unit {
 }
 
 ///|
+fn split_lines(content : String) -> Array[String] {
+  let lines : Array[String] = []
+  for line in content.split("\n") {
+    lines.push(line.to_owned())
+  }
+  lines
+}
+
+///|
+fn print_comparison(
+  lines_a : Array[String],
+  lines_b : Array[String],
+  json : Bool,
+) -> Unit {
+  let comparison = @sortlog.compare_shifts(
+    diagnose_lines(lines_a),
+    diagnose_lines(lines_b),
+  )
+  if json {
+    println(@sortlog.render_shift_comparison_json(comparison))
+  } else {
+    println(@sortlog.render_shift_comparison(comparison))
+  }
+}
+
+///|
 fn run_sample(json : Bool) -> Unit {
   print_report(
     sample_lines(),
@@ -179,15 +229,21 @@ async fn main {
       println(usage())
       @env.exit(2)
     }
+    Compare(path_a, path_b, json) =>
+      match (read_log_file(path_a), read_log_file(path_b)) {
+        (Some(content_a), Some(content_b)) =>
+          print_comparison(split_lines(content_a), split_lines(content_b), json)
+        _ => {
+          println(
+            "错误: 无法读取对比日志文件: \{path_a} / \{path_b}（不存在或不是普通文件）",
+          )
+          @env.exit(1)
+        }
+      }
     LogFile(path, json) =>
       match read_log_file(path) {
-        Some(content) => {
-          let lines : Array[String] = []
-          for line in content.split("\n") {
-            lines.push(line.to_owned())
-          }
-          print_report(lines, json, "文件: \{path}")
-        }
+        Some(content) =>
+          print_report(split_lines(content), json, "文件: \{path}")
         None => {
           println(
             "错误: 无法读取日志文件: \{path}（不存在或不是普通文件）",
@@ -210,6 +266,13 @@ fn main {
       println("错误: \{message}")
       println(usage())
       @env.exit(2)
+    }
+    Compare(path_a, path_b, json) => {
+      ignore(json)
+      println(
+        "错误: 当前目标（js/wasm-gc）不支持读文件，无法对比 \{path_a} / \{path_b}；请用 wasm 或 native 目标运行",
+      )
+      @env.exit(1)
     }
     LogFile(path, json) => {
       ignore(json)
