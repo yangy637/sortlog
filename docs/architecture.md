@@ -44,7 +44,8 @@ Diagnosis { total, failures, failure_rate, ci, repeats, windows,
   │
   ├─ render_diagnosis            文本报告（含 ASCII 窗口图 + 处置清单）
   ├─ render_diagnosis_markdown   交接班 Markdown
-  └─ render_diagnosis_json       机器可读 JSON（字段子集，见局限文档）
+  ├─ render_diagnosis_json       机器可读 JSON（字段子集，见局限文档）
+  └─ render_quarantine_csv       隔离复检名单 CSV（RFC 4180 转义）
 ```
 
 要点：
