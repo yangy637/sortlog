@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0 — 2026-12-28
+
+异常条码清单导出（隔离名单不再只能从整份报告里抄）：
+- 新 API `render_quarantine_csv(diagnosis)`：隔离复检名单导出为
+  CSV（barcode/failures/scans/failure_rate/首末失败时间/跨度/
+  action），顺序与 `Diagnosis.repeats` 一致（失败降序、条码升序），
+  空名单也保留表头；条码含逗号/引号/换行时按 RFC 4180 转义，
+  无时间戳的旧格式失败跨度留空、不编造时长。
+- CLI `--quarantine-csv [日志文件]`：只输出隔离名单 CSV，可直接
+  重定向成文件给班组打印复检或喂工单系统；与 `--json`/`--compare`
+  互斥，无文件时用内置样例。
+- 测试 82 → 85：CSV 行/表头/转义/空名单与 CLI 解析用例。
+
 ## 0.6.0 — 2026-12-27
 
 第二波实质提升：

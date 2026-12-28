@@ -3,7 +3,7 @@
 [![CI](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml/badge.svg)](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![MoonBit](https://img.shields.io/badge/MoonBit-moonc%20%3E%3D%201.0.0--rc3-orange.svg)](https://www.moonbitlang.com)
-[![Tests](https://img.shields.io/badge/tests-82%20passing-brightgreen.svg)](#测试与-ci)
+[![Tests](https://img.shields.io/badge/tests-85%20passing-brightgreen.svg)](#测试与-ci)
 [![Coverage](https://img.shields.io/badge/library%20coverage-95.2%25-brightgreen.svg)](#测试与-ci)
 
 [English README](README.en.md) · [在线演示](https://yangy637.github.io/sortlog/web/) · [性能基准](docs/benchmarks.md)
@@ -53,6 +53,7 @@ GitHub Pages 的方法见 `web/README.md`（Pages 开启后地址为
 moon run cmd/main -- examples/uniform_failure.log
 moon run cmd/main -- --json examples/label_problem.log
 moon run cmd/main -- --compare examples/healthy.log examples/uniform_failure.log
+moon run cmd/main -- --quarantine-csv examples/sample_shift.log > quarantine.csv
 moon run cmd/main -- --help
 ```
 
@@ -104,7 +105,7 @@ moon test
 
 ```bash
 moon run cmd/main   # 内置样例：扫描头渐进脏污 + 重复失败包裹
-moon test           # 82 个测试
+moon test           # 85 个测试
 ```
 
 样例真实输出（本机实跑，未改动）：
@@ -168,6 +169,7 @@ let d = @sortlog.diagnose(parsed.events, @sortlog.default_config())
 println(@sortlog.render_diagnosis(d))          // 文本报告
 let md = @sortlog.render_diagnosis_markdown(d) // 交接班文档
 let json = @sortlog.render_diagnosis_json(d)   // 系统接入
+let csv = @sortlog.render_quarantine_csv(d)    // 隔离复检名单 CSV
 ```
 
 流式接入（逐条喂，内存不随事件总数膨胀）：
@@ -278,7 +280,7 @@ ERR <错误码> <条码>                         旧格式：失败
 `default_config`、`diagnose`、`new_stream_diagnoser`
 （`feed_event`/`feed_line`/`finish`/`tracked_barcodes`）、
 `render_diagnosis`、`render_window_chart`、
-`render_diagnosis_markdown`、`render_diagnosis_json`、`calibrate_baseline`、`render_calibration_record`、
+`render_diagnosis_markdown`、`render_diagnosis_json`、`render_quarantine_csv`、`calibrate_baseline`、`render_calibration_record`、
 `root_cause_label`、`root_cause_code`。
 
 ## 真实使用流程
@@ -297,7 +299,7 @@ moon fmt --check
 moon test
 ```
 
-82 个测试（黑盒 + 白盒，wasm/wasm-gc/js/native 四目标全过）覆盖：四种格式解析与数据质量、EAN-13、
+85 个测试（黑盒 + 白盒，wasm/wasm-gc/js/native 四目标全过）覆盖：四种格式解析与数据质量、EAN-13、
 重复包裹、窗口、漂移（渐进检出/稳定不误报）、Wilson/z 检验
 （小样本不显著）、趋势（上升预测/平坦不预测）、四类根因与
 均匀失败反例、负载均衡、设备下钻（漂移设备定位/无设备字段/流式一致）、

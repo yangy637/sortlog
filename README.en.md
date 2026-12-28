@@ -3,7 +3,7 @@
 [![CI](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml/badge.svg)](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![MoonBit](https://img.shields.io/badge/MoonBit-moonc%20%3E%3D%201.0.0--rc3-orange.svg)](https://www.moonbitlang.com)
-[![Tests](https://img.shields.io/badge/tests-82%20passing-brightgreen.svg)](#tests--ci)
+[![Tests](https://img.shields.io/badge/tests-85%20passing-brightgreen.svg)](#tests--ci)
 [![Coverage](https://img.shields.io/badge/library%20coverage-95.2%25-brightgreen.svg)](#tests--ci)
 
 [中文 README](README.md) · [Live demo (static page)](web/index.html) ·
@@ -54,6 +54,7 @@ CLI:
 moon run cmd/main -- examples/uniform_failure.log
 moon run cmd/main -- --json examples/label_problem.log
 moon run cmd/main -- --compare examples/healthy.log examples/uniform_failure.log
+moon run cmd/main -- --quarantine-csv examples/sample_shift.log > quarantine.csv
 moon run cmd/main -- --help
 ```
 
@@ -109,7 +110,7 @@ moon test
 
 ```bash
 moon run cmd/main   # built-in sample: dirtying scanner + repeat parcel
-moon test           # 82 tests
+moon test           # 85 tests
 ```
 
 Library use:
@@ -183,7 +184,7 @@ moon fmt --check
 moon test
 ```
 
-82 tests (blackbox + whitebox, wasm/wasm-gc/js/native) covering:
+85 tests (blackbox + whitebox, wasm/wasm-gc/js/native) covering:
 four-format parsing and data quality, EAN-13, repeat parcels,
 windows, drift (gradual detection / stable no-false-alarm), Wilson
 and z-tests (small samples not significant), trend (rising

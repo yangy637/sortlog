@@ -641,3 +641,56 @@ test "calibration refuses small or faulty baseline samples" {
   assert_true(!empty.calibrated)
   @test.assert_eq(empty.sample_total, 0)
 }
+
+///|
+test "quarantine csv export rows header and escaping" {
+  let lines = [
+    "@0 SCAN-01 ERR E01 PKG-A", "@60 SCAN-01 ERR E01 PKG-A", "@120 SCAN-01 ERR E01 PKG-A",
+    "@180 SCAN-01 OK PKG-A", "@0 SCAN-02 ERR E03 PKG-B", "@30 SCAN-02 ERR E03 PKG-B",
+    "@0 SCAN-02 OK PKG-C",
+  ]
+  let d = @sortlog.diagnose(
+    @sortlog.parse_events(lines).events,
+    @sortlog.default_config(),
+  )
+  let csv = @sortlog.render_quarantine_csv(d)
+  assert_true(
+    csv.has_prefix(
+      "barcode,failures,scans,failure_rate,first_failure_ts,last_failure_ts,span_secs,action\n",
+    ),
+  )
+  // Failures desc: PKG-A (3/4, span 120s) before PKG-B (2/2 short loop).
+  assert_true(csv.contains("PKG-A,3,4,0.7500,0,120,120,quarantine_recheck\n"))
+  assert_true(csv.contains("PKG-B,2,2,1.0000,0,30,30,quarantine_recheck\n"))
+  assert_true(!csv.contains("PKG-C"))
+  // A barcode containing comma+quote must stay one quoted CSV field,
+  // and untimed legacy failures get an empty span, not a fake duration.
+  let weird = {
+    ..d,
+    repeats: [
+      {
+        barcode: "A,\"B",
+        failures: 3,
+        scans: 3,
+        first_failure_ts: -1,
+        last_failure_ts: -1,
+      },
+    ],
+  }
+  let weird_csv = @sortlog.render_quarantine_csv(weird)
+  assert_true(
+    weird_csv.contains("\"A,\"\"B\",3,3,1.0000,-1,-1,,quarantine_recheck\n"),
+  )
+}
+
+///|
+test "quarantine csv export empty list is header only" {
+  let d = @sortlog.diagnose(
+    @sortlog.parse_events(["@0 SCAN-01 OK PKG-1"]).events,
+    @sortlog.default_config(),
+  )
+  @test.assert_eq(
+    @sortlog.render_quarantine_csv(d),
+    "barcode,failures,scans,failure_rate,first_failure_ts,last_failure_ts,span_secs,action\n",
+  )
+}

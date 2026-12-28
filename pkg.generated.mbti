@@ -68,6 +68,8 @@ pub fn render_diagnosis_json(Diagnosis) -> String
 
 pub fn render_diagnosis_markdown(Diagnosis) -> String
 
+pub fn render_quarantine_csv(Diagnosis) -> String
+
 pub fn render_shift_comparison(ShiftComparison) -> String
 
 pub fn render_shift_comparison_json(ShiftComparison) -> String

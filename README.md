@@ -3,8 +3,10 @@
 [![CI](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml/badge.svg)](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![MoonBit](https://img.shields.io/badge/MoonBit-moonc%20%3E%3D%201.0.0--rc3-orange.svg)](https://www.moonbitlang.com)
-[![Tests](https://img.shields.io/badge/tests-73%20passing-brightgreen.svg)](#测试与-ci)
-[![Coverage](https://img.shields.io/badge/library%20coverage-96.0%25-brightgreen.svg)](#测试与-ci)
+[![Tests](https://img.shields.io/badge/tests-85%20passing-brightgreen.svg)](#测试与-ci)
+[![Coverage](https://img.shields.io/badge/library%20coverage-95.2%25-brightgreen.svg)](#测试与-ci)
+
+[English README](README.en.md) · [在线演示](https://yangy637.github.io/sortlog/web/) · [性能基准](docs/benchmarks.md)
 
 ## 目录
 
@@ -42,7 +44,7 @@
 脏污、单设备集中故障、均匀全线失败、重复包裹+坏标签四个场景，也可
 粘贴自己的日志诊断。克隆后直接用浏览器打开该文件即可；部署到
 GitHub Pages 的方法见 `web/README.md`（Pages 开启后地址为
-`https://yangy637.github.io/sortlog/web/`，未开启前请勿当作已上线链接）。
+`https://yangy637.github.io/sortlog/web/`，已上线）。
 演示页 JS 是核心规则的复刻，权威实现是本 MoonBit 库。
 
 命令行同样可直接诊断日志文件：
@@ -50,6 +52,8 @@ GitHub Pages 的方法见 `web/README.md`（Pages 开启后地址为
 ```bash
 moon run cmd/main -- examples/uniform_failure.log
 moon run cmd/main -- --json examples/label_problem.log
+moon run cmd/main -- --compare examples/healthy.log examples/uniform_failure.log
+moon run cmd/main -- --quarantine-csv examples/sample_shift.log > quarantine.csv
 moon run cmd/main -- --help
 ```
 
@@ -101,7 +105,7 @@ moon test
 
 ```bash
 moon run cmd/main   # 内置样例：扫描头渐进脏污 + 重复失败包裹
-moon test           # 73 个测试
+moon test           # 85 个测试
 ```
 
 样例真实输出（本机实跑，未改动）：
@@ -165,6 +169,7 @@ let d = @sortlog.diagnose(parsed.events, @sortlog.default_config())
 println(@sortlog.render_diagnosis(d))          // 文本报告
 let md = @sortlog.render_diagnosis_markdown(d) // 交接班文档
 let json = @sortlog.render_diagnosis_json(d)   // 系统接入
+let csv = @sortlog.render_quarantine_csv(d)    // 隔离复检名单 CSV
 ```
 
 流式接入（逐条喂，内存不随事件总数膨胀）：
@@ -275,7 +280,7 @@ ERR <错误码> <条码>                         旧格式：失败
 `default_config`、`diagnose`、`new_stream_diagnoser`
 （`feed_event`/`feed_line`/`finish`/`tracked_barcodes`）、
 `render_diagnosis`、`render_window_chart`、
-`render_diagnosis_markdown`、`render_diagnosis_json`、`calibrate_baseline`、`render_calibration_record`、
+`render_diagnosis_markdown`、`render_diagnosis_json`、`render_quarantine_csv`、`calibrate_baseline`、`render_calibration_record`、
 `root_cause_label`、`root_cause_code`。
 
 ## 真实使用流程
@@ -294,7 +299,7 @@ moon fmt --check
 moon test
 ```
 
-73 个测试（黑盒 + 白盒，wasm/wasm-gc/js/native 四目标全过）覆盖：四种格式解析与数据质量、EAN-13、
+85 个测试（黑盒 + 白盒，wasm/wasm-gc/js/native 四目标全过）覆盖：四种格式解析与数据质量、EAN-13、
 重复包裹、窗口、漂移（渐进检出/稳定不误报）、Wilson/z 检验
 （小样本不显著）、趋势（上升预测/平坦不预测）、四类根因与
 均匀失败反例、负载均衡、设备下钻（漂移设备定位/无设备字段/流式一致）、
@@ -313,7 +318,26 @@ EAN-13 边界、CSV/JSONL 畸形、窗口整分钟边界、Wilson n=0、配置�
 - [docs/algorithms.md](docs/algorithms.md) — 公式与默认参数全表
 - [docs/calibration.md](docs/calibration.md) — 现场参数标定流程
 - [docs/limitations-roadmap.md](docs/limitations-roadmap.md) — 局限与路线图（详版）
-- [examples/](examples/README.md) — 五个场景样例日志与预期输出
+- [docs/benchmarks.md](docs/benchmarks.md) — 性能基准实测与复现
+- [docs/pages.md](docs/pages.md) — GitHub Pages 部署说明
+- [examples/](examples/README.md) — 五个场景样例日志与预期输出（含班次对比）
+- [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+
+## 班次对比（交接班）
+
+`compare_shifts(上一班诊断, 本班诊断)` 给出带显著性纪律的结论：
+失败率变化不显著就是「无显著变化」，不把噪声报成趋势；任一班为空
+是「数据不足」，不下假结论。逐台设备健康评分
+`clamp(100 − 200×失败率 − 漂移惩罚, 0, 100)`（惩罚 Normal 0 /
+Warning 10 / Critical 25），按评分变化升序排列，新增/消失设备单独
+点名。文本与 JSON 双导出，CLI：
+
+```bash
+moon run cmd/main -- --compare examples/healthy.log examples/uniform_failure.log
+moon run cmd/main -- --json --compare A.log B.log
+```
+
+预期输出见 `examples/expected/shift_compare.md`（本机实跑）。
 
 ## FAQ
 

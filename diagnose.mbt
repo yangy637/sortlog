@@ -1971,6 +1971,56 @@ pub fn render_diagnosis_json(d : Diagnosis) -> String {
 }
 
 ///|
+/// RFC 4180 field escaping: quote when the field contains a comma,
+/// quote or newline, doubling embedded quotes. Barcodes come from
+/// device logs, so they must never be able to break the column layout
+/// (or smuggle extra rows) of the exported quarantine list.
+fn csv_escape(text : String) -> String {
+  if !(text.contains(",") || text.contains("\"") || text.contains("\n")) {
+    return text
+  }
+  let mut out = "\""
+  for c in text {
+    if c == '"' {
+      out = out + "\"\""
+    } else {
+      out = out + c.to_string()
+    }
+  }
+  out + "\""
+}
+
+///|
+/// Export the quarantine (repeat-failing parcel) list as CSV, one row
+/// per parcel in the same deterministic order as `Diagnosis.repeats`
+/// (failures desc, barcode asc), so a shift team can open it in a
+/// spreadsheet, print it as the manual re-check checklist, or feed it
+/// to a ticketing system without parsing the full report. The header
+/// row is always present, even when the list is empty. Timestamps are
+/// the log's own seconds (`-1` for untimed legacy lines); `span_secs`
+/// is empty when either endpoint is untimed instead of inventing a
+/// duration. `action` is the fixed disposition for every row.
+pub fn render_quarantine_csv(d : Diagnosis) -> String {
+  let mut text = "barcode,failures,scans,failure_rate,first_failure_ts,last_failure_ts,span_secs,action\n"
+  for r in d.repeats {
+    let rate = if r.scans > 0 {
+      num4(r.failures.to_double() / r.scans.to_double())
+    } else {
+      "0.0000"
+    }
+    let span = if r.first_failure_ts >= 0 &&
+      r.last_failure_ts >= r.first_failure_ts {
+      "\{r.last_failure_ts - r.first_failure_ts}"
+    } else {
+      ""
+    }
+    text = text +
+      "\{csv_escape(r.barcode)},\{r.failures},\{r.scans},\{rate},\{r.first_failure_ts},\{r.last_failure_ts},\{span},quarantine_recheck\n"
+  }
+  text
+}
+
+///|
 /// Export the diagnosis as Markdown for shift-handover documents.
 pub fn render_diagnosis_markdown(d : Diagnosis) -> String {
   let mut text = "# 分拣扫码故障诊断报告\n\n"
