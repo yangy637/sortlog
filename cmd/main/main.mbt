@@ -24,6 +24,8 @@ enum Cli {
   Sample(Bool)
   LogFile(String, Bool)
   Compare(String, String, Bool)
+  QuarantineSample
+  QuarantineFile(String)
   Bad(String)
 }
 
@@ -39,6 +41,8 @@ fn usage() -> String {
   "  moon run cmd/main -- --compare A.log B.log\n" +
   "                                       对比两班日志（A上一班 B本班）\n" +
   "  moon run cmd/main -- --json --compare A.log B.log\n" +
+  "  moon run cmd/main -- --quarantine-csv [日志文件]\n" +
+  "                                       只导出隔离复检名单 CSV（无文件则用样例）\n" +
   "                                       班次对比（JSON）\n" +
   "  moon run cmd/main -- --help          显示本说明\n" +
   "日志每行一条扫码事件，支持 legacy / extended(@时间 设备) / CSV / JSONL 格式，可混排。"
@@ -62,6 +66,7 @@ fn parse_cli(args : Array[String]) -> Cli {
   let mut json = false
   let mut sample = false
   let mut compare = false
+  let mut quarantine_csv = false
   let mut file : String? = None
   let mut file2 : String? = None
   while i < args.length() {
@@ -72,6 +77,7 @@ fn parse_cli(args : Array[String]) -> Cli {
       "--json" => json = true
       "--sample" => sample = true
       "--compare" => compare = true
+      "--quarantine-csv" => quarantine_csv = true
       "--" => ()
       _ =>
         if arg.has_prefix("-") {
@@ -85,6 +91,9 @@ fn parse_cli(args : Array[String]) -> Cli {
         }
     }
   }
+  if quarantine_csv && (json || compare) {
+    return Bad("--quarantine-csv 不能与 --json / --compare 同时使用")
+  }
   match (file, file2) {
     (Some(a), Some(b)) =>
       if sample {
@@ -97,6 +106,8 @@ fn parse_cli(args : Array[String]) -> Cli {
     (Some(path), None) =>
       if sample {
         Bad("--sample 不能与日志文件同时使用")
+      } else if quarantine_csv {
+        QuarantineFile(path)
       } else if compare {
         Bad("--compare 需要两个日志文件（A上一班 B本班）")
       } else {
@@ -105,6 +116,8 @@ fn parse_cli(args : Array[String]) -> Cli {
     (None, _) =>
       if compare {
         Bad("--compare 需要两个日志文件（A上一班 B本班）")
+      } else if quarantine_csv {
+        QuarantineSample
       } else {
         Sample(json)
       }
@@ -170,6 +183,14 @@ fn print_report(lines : Array[String], json : Bool, header : String) -> Unit {
 }
 
 ///|
+fn print_quarantine_csv(lines : Array[String]) -> Unit {
+  // println adds its own newline, so drop the CSV's trailing one to
+  // keep redirected output a clean file with no blank last line.
+  let csv = @sortlog.render_quarantine_csv(diagnose_lines(lines))
+  println(csv[:csv.length() - 1].to_owned())
+}
+
+///|
 fn split_lines(content : String) -> Array[String] {
   let lines : Array[String] = []
   for line in content.split("\n") {
@@ -224,6 +245,7 @@ async fn main {
   match parse_cli(@env.args()) {
     Help => println(usage())
     Sample(json) => run_sample(json)
+    QuarantineSample => print_quarantine_csv(sample_lines())
     Bad(message) => {
       println("错误: \{message}")
       println(usage())
@@ -236,6 +258,16 @@ async fn main {
         _ => {
           println(
             "错误: 无法读取对比日志文件: \{path_a} / \{path_b}（不存在或不是普通文件）",
+          )
+          @env.exit(1)
+        }
+      }
+    QuarantineFile(path) =>
+      match read_log_file(path) {
+        Some(content) => print_quarantine_csv(split_lines(content))
+        None => {
+          println(
+            "错误: 无法读取日志文件: \{path}（不存在或不是普通文件）",
           )
           @env.exit(1)
         }
@@ -262,6 +294,7 @@ fn main {
   match parse_cli(@env.args()) {
     Help => println(usage())
     Sample(json) => run_sample(json)
+    QuarantineSample => print_quarantine_csv(sample_lines())
     Bad(message) => {
       println("错误: \{message}")
       println(usage())
@@ -271,6 +304,12 @@ fn main {
       ignore(json)
       println(
         "错误: 当前目标（js/wasm-gc）不支持读文件，无法对比 \{path_a} / \{path_b}；请用 wasm 或 native 目标运行",
+      )
+      @env.exit(1)
+    }
+    QuarantineFile(path) => {
+      println(
+        "错误: 当前目标（js/wasm-gc）不支持读文件，无法导出 \{path} 的隔离名单；请用 wasm 或 native 目标运行，如 moon run cmd/main -- --quarantine-csv \{path}",
       )
       @env.exit(1)
     }

@@ -110,3 +110,25 @@ test "cli parse compare modes" {
     _ => assert_true(false)
   }
 }
+
+///|
+test "cli parse quarantine csv modes" {
+  match parse_cli(["main.wasm", "--quarantine-csv"]) {
+    QuarantineSample => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--quarantine-csv", "shift.log"]) {
+    QuarantineFile("shift.log") => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--json", "--quarantine-csv"]) {
+    Bad(_) => ()
+    _ => assert_true(false)
+  }
+  match
+    parse_cli(["main.wasm", "--compare", "--quarantine-csv", "a.log", "b.log"]) {
+    Bad(_) => ()
+    _ => assert_true(false)
+  }
+  assert_true(usage().contains("--quarantine-csv"))
+}
