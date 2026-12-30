@@ -3,8 +3,8 @@
 [![CI](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml/badge.svg)](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![MoonBit](https://img.shields.io/badge/MoonBit-moonc%20%3E%3D%201.0.0--rc3-orange.svg)](https://www.moonbitlang.com)
-[![Tests](https://img.shields.io/badge/tests-99%20passing-brightgreen.svg)](#tests--ci)
-[![Coverage](https://img.shields.io/badge/library%20coverage-95.7%25-brightgreen.svg)](#tests--ci)
+[![Tests](https://img.shields.io/badge/tests-109%20passing-brightgreen.svg)](#tests--ci)
+[![Coverage](https://img.shields.io/badge/library%20coverage-95.8%25-brightgreen.svg)](#tests--ci)
 
 [中文 README](README.md) · [Live demo (static page)](web/index.html) ·
 [Benchmarks](docs/benchmarks.md) · [Algorithms](docs/algorithms.md)
@@ -111,7 +111,7 @@ moon test
 
 ```bash
 moon run cmd/main   # built-in sample: dirtying scanner + repeat parcel
-moon test           # 99 tests
+moon test           # 109 tests
 ```
 
 Library use:
@@ -120,6 +120,7 @@ Library use:
 let parsed = @sortlog.parse_events(lines)
 let d = @sortlog.diagnose(parsed.events, @sortlog.default_config())
 println(@sortlog.render_diagnosis(d))
+let html = @sortlog.render_diagnosis_html(d) // offline single-file HTML report
 // Shift handover:
 let cmp = @sortlog.compare_shifts(prev_diagnosis, d)
 println(@sortlog.render_shift_comparison(cmp))
@@ -135,7 +136,7 @@ reported, never silently dropped:
 - Legacy: `OK <barcode>` / `ERR <code> <barcode>` (no time/device;
   counted in totals and root-cause scoring, excluded from windows)
 - CSV: `<seconds>,<device>,OK|ERR,<code>,<barcode>`
-- JSON Lines: flat object with `ts` / `device` / `ok` / `code` /
+- JSON Lines: flat object with `ts` / `device` / `status` / `code` /
   `barcode` fields (subset parser: no escapes/nesting)
 
 Error codes E01–E04 map to barcode-damaged / orientation /
@@ -159,6 +160,12 @@ Full formulas and parameter table: [docs/algorithms.md](docs/algorithms.md).
   pooled two-proportion z-test for device/shift differences;
   least-squares trend forecast that refuses to forecast flat data
   (or crossings more than 10000 windows out).
+- **SPC p-chart & change point** (`p_chart_limits` /
+  `p_chart_violations` / `estimate_change_point`): 3-sigma p-chart
+  limits `p ± 3·sqrt(p(1-p)/n)` judged per window with its own
+  sample size, plus cumulative-deviation change-point localisation
+  for "which window did the level shift at". Complements CUSUM;
+  formulas and limits in docs/algorithms.md.
 - **Load balance**: normalized entropy + Gini over chute/device
   volumes with overload diversion advice.
 - **Calibration**: `calibrate_baseline` derives baseline/CUSUM
@@ -172,8 +179,9 @@ Full formulas and parameter table: [docs/algorithms.md](docs/algorithms.md).
 
 ## Performance
 
-Measured on the development VM (AMD EPYC, 4 vCPU): 1,000,000 log
-lines diagnosed end-to-end via the CLI in a few seconds; see
+Measured on the development VM (AMD EPYC, 4 vCPU, 2026-12-30):
+1,000,000 log lines diagnosed end-to-end via the CLI in 11.2s
+median (~89k lines/s, near-linear above 100k lines); see
 [docs/benchmarks.md](docs/benchmarks.md) for the real table,
 method, and reproduction command. Streaming mode memory is bounded
 independent of event count.
@@ -186,7 +194,7 @@ moon fmt --check
 moon test
 ```
 
-99 tests (blackbox + whitebox, wasm/wasm-gc/js/native) covering:
+109 tests (blackbox + whitebox, wasm/wasm-gc/js/native) covering:
 four-format parsing and data quality, EAN-13, repeat parcels,
 windows, drift (gradual detection / stable no-false-alarm), Wilson
 and z-tests (small samples not significant), trend (rising
@@ -199,12 +207,16 @@ appeared/disappeared devices, health-score formula), CLI parsing,
 hostile-input rendering (control characters / pipes / backticks
 cannot break JSON or Markdown tables), diagnosis-confidence
 labelling, a 4000-line deterministic malformed-log soak test
-(count conservation, streaming = batch), and 35
-degenerate-input cases in `edge_test.mbt`.
-Library line coverage (`moon coverage analyze`):
-962/1005 = 95.7% (diagnose.mbt 801/829, compare.mbt 90/99,
-sortlog.mbt 71/77; CLI entry excluded as it is mostly target-gated
-file IO). GitHub Actions CI runs check, build, format check,
+(count conservation, streaming = batch), offline HTML report
+(injection escaping), SPC p-chart limits / change-point
+localisation, property invariants in `property_test.mbt`
+(LCG random streams: intervals, scores, streaming = batch,
+export well-formedness), and 35 degenerate-input cases in
+`edge_test.mbt`.
+Library line coverage (`moon coverage analyze`, 2026-12-30):
+1047/1093 = 95.8% (diagnose.mbt 803/829, compare.mbt 90/99,
+sortlog.mbt 71/77, html_report.mbt 56/61, spc.mbt 27/27;
+CLI entry excluded as it is mostly target-gated file IO). GitHub Actions CI runs check, build, format check,
 tests (including `--release`) on Ubuntu + Windows, plus a coverage
 summary step on Ubuntu.
 
@@ -238,8 +250,10 @@ with `calibrate_baseline`, leaving an auditable record.
 bounded memory; batch `diagnose` feeds it one by one, so results
 agree (test-locked).
 
-**Ticket-system integration?** Text, Markdown, and JSON exports;
-CLI `--json` and `--compare --json` emit machine-readable output.
+**Ticket-system integration?** Text, Markdown, JSON, and offline
+HTML exports; CLI `--json` emits machine-readable output and
+`--html` a single-file report (no scripts, no external assets,
+all user data escaped).
 
 ## Limitations
 

@@ -3,8 +3,8 @@
 [![CI](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml/badge.svg)](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![MoonBit](https://img.shields.io/badge/MoonBit-moonc%20%3E%3D%201.0.0--rc3-orange.svg)](https://www.moonbitlang.com)
-[![Tests](https://img.shields.io/badge/tests-99%20passing-brightgreen.svg)](#测试与-ci)
-[![Coverage](https://img.shields.io/badge/library%20coverage-95.7%25-brightgreen.svg)](#测试与-ci)
+[![Tests](https://img.shields.io/badge/tests-109%20passing-brightgreen.svg)](#测试与-ci)
+[![Coverage](https://img.shields.io/badge/library%20coverage-95.8%25-brightgreen.svg)](#测试与-ci)
 
 [English README](README.en.md) · [在线演示](https://yangy637.github.io/sortlog/web/) · [性能基准](docs/benchmarks.md)
 
@@ -54,6 +54,7 @@ moon run cmd/main -- examples/uniform_failure.log
 moon run cmd/main -- --json examples/label_problem.log
 moon run cmd/main -- --compare examples/healthy.log examples/uniform_failure.log
 moon run cmd/main -- --quarantine-csv examples/sample_shift.log > quarantine.csv
+moon run cmd/main -- --html examples/uniform_failure.log > report.html  # 离线单文件 HTML 报告
 moon run cmd/main -- --bench   # 一键性能基准：内置10万行确定性日志
 moon run cmd/main -- --help
 ```
@@ -80,6 +81,7 @@ Wilson区间/z检验  趋势预测      负载熵/基尼 · EAN-13校验
         Diagnosis ──► 文本报告（含ASCII趋势图+处置清单）
                   ──► Markdown 导出（交接班文档）
                   ──► JSON 导出（含 action_items 处置清单，接入交接班/工单系统）
+                  ──► HTML 离线报告（单文件、内联 SVG 窗口图，可转发归档）
 ```
 
 清晰边界：只做扫码日志诊断这一件事；不连设备、不存个人信息、
@@ -106,7 +108,7 @@ moon test
 
 ```bash
 moon run cmd/main   # 内置样例：扫描头渐进脏污 + 重复失败包裹
-moon test           # 99 个测试
+moon test           # 109 个测试
 ```
 
 样例真实输出（本机实跑，未改动）：
@@ -172,6 +174,7 @@ println(@sortlog.render_diagnosis(d))          // 文本报告
 let md = @sortlog.render_diagnosis_markdown(d) // 交接班文档
 let json = @sortlog.render_diagnosis_json(d)   // 系统接入
 let csv = @sortlog.render_quarantine_csv(d)    // 隔离复检名单 CSV
+let html = @sortlog.render_diagnosis_html(d)   // 离线 HTML 报告（单文件）
 ```
 
 流式接入（逐条喂，内存不随事件总数膨胀）：
@@ -241,6 +244,11 @@ ERR <错误码> <条码>                         旧格式：失败
   预测达到 `alert_rate`（默认 10%）还需几个窗口；无上升趋势时
   明确返回不预测，不编造时间。预计超过 10000 个窗口
   （1 分钟窗约 7 天）同样视为无有效上升趋势，不外推天文数字。
+- **SPC p 图与变点定位**（`p_chart_limits` / `p_chart_violations` /
+  `estimate_change_point`）：p 图 3σ 控制限 `p ± 3·sqrt(p(1-p)/n)`
+  逐窗用自身样本量判定哪一窗统计上失控；累积偏差法定位失败率
+  水平从哪一窗开始跳变。与 CUSUM（持续小幅上移）互补，公式与
+  局限见 docs/algorithms.md。
 - **负载均衡**：设备负载分布的 Shannon 熵（归一化，1=完全均匀）与
   基尼系数（0=均匀）；最大负载超过均分 1.5 倍且占比 >40% 判过载，
   给出分流建议。
@@ -287,7 +295,8 @@ ERR <错误码> <条码>                         旧格式：失败
 `default_config`、`diagnose`、`new_stream_diagnoser`
 （`feed_event`/`feed_line`/`finish`/`tracked_barcodes`）、
 `render_diagnosis`、`render_window_chart`、
-`render_diagnosis_markdown`、`render_diagnosis_json`、`render_quarantine_csv`、`diagnosis_confidence`、`calibrate_baseline`、`render_calibration_record`、
+`render_diagnosis_markdown`、`render_diagnosis_json`、`render_diagnosis_html`、`render_quarantine_csv`、`diagnosis_confidence`、`calibrate_baseline`、`render_calibration_record`、
+`p_chart_limits`、`p_chart_violations`、`estimate_change_point`、
 `root_cause_label`、`root_cause_code`。
 
 ## 真实使用流程
@@ -296,7 +305,8 @@ ERR <错误码> <条码>                         旧格式：失败
 2. `parse_events` 解析，先看数据质量（异常/乱序/重复率）确认日志可信；
 3. `diagnose` 出报告：先看处置清单第一条（最高分根因），
    再看设备下钻确认哪台在漂移、隔离重复包裹，最后看趋势决定是否提前清洁扫描头；
-4. Markdown 贴交接班记录，JSON 进工单系统留档，下一班对比 CUSUM 是否回落。
+4. Markdown 贴交接班记录，JSON 进工单系统留档，HTML 报告转发
+   班组长或归档，下一班对比 CUSUM 是否回落。
 
 ## 测试与 CI
 
@@ -306,7 +316,7 @@ moon fmt --check
 moon test
 ```
 
-99 个测试（黑盒 + 白盒，wasm/wasm-gc/js/native 四目标全过）覆盖：四种格式解析与数据质量、EAN-13、
+109 个测试（黑盒 + 白盒，wasm/wasm-gc/js/native 四目标全过）覆盖：四种格式解析与数据质量、EAN-13、
 重复包裹、窗口、漂移（渐进检出/稳定不误报）、Wilson/z 检验
 （小样本不显著）、趋势（上升预测/平坦不预测）、四类根因与
 均匀失败反例、负载均衡、设备下钻（漂移设备定位/无设备字段/流式一致）、
@@ -316,10 +326,13 @@ moon test
 近均匀不误判、99/1 极端倾斜、重复包裹 2/3 次与 300s/301s 边界、
 EAN-13 边界、CSV/JSONL 畸形、窗口整分钟边界、Wilson n=0、配置极端）
 、敌意输入渲染（控制字符/竖线/反引号不破 JSON 与 Markdown 表）、
-结论置信度标注、4000 行确定性畸形日志抗崩（计数守恒、流式=批量）
-与 CLI 参数解析测试。行覆盖率（`moon coverage analyze`，2026-12-30 实测）：库代码
-962/1005 = 95.7%（diagnose.mbt 801/829、compare.mbt 90/99、sortlog.mbt 71/77；
-CLI 入口多为目标门控文件 IO，不计入库覆盖率）。GitHub Actions CI 在 push/PR 时跑
+结论置信度标注、4000 行确定性畸形日志抗崩（计数守恒、流式=批量）、
+HTML 离线报告（含注入转义）、SPC p 图控制限/变点定位、
+`property_test.mbt` 属性不变式（LCG 随机流：区间/评分/流式=批量/
+导出良构）与 CLI 参数解析测试。行覆盖率（`moon coverage analyze`，
+2026-12-30 实测）：库代码 1047/1093 = 95.8%（diagnose.mbt 803/829、
+compare.mbt 90/99、sortlog.mbt 71/77、html_report.mbt 56/61、
+spc.mbt 27/27；CLI 入口多为目标门控文件 IO，不计入库覆盖率）。GitHub Actions CI 在 push/PR 时跑
 `moon check --deny-warn`、`moon build`、格式检查与 `moon test`（含 `--release`）。
 
 ## 深入文档
@@ -364,8 +377,9 @@ moon run cmd/main -- --json --compare A.log B.log
 **能实时用吗？** 能。`StreamDiagnoser` 逐条喂入、内存有界，批量
 `diagnose` 即逐条喂流式，两者结果一致（有测试锁定）。
 
-**报告能进工单系统吗？** 能。文本、Markdown、JSON 三种导出，
-CLI `--json` 直接输出 JSON。
+**报告能进工单系统吗？** 能。文本、Markdown、JSON、HTML 四种
+导出，CLI `--json` 直接输出 JSON，`--html` 输出可离线打开的
+单文件报告（无脚本、无外部资源，用户数据全部转义）。
 
 ## 局限与路线图
 

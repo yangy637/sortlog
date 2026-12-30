@@ -42,6 +42,8 @@ pub fn ean13_check_digit(String) -> Int32?
 
 pub fn empty_report() -> Report
 
+pub fn estimate_change_point(Array[WindowStat]) -> Int32?
+
 pub fn failure_rate(Report) -> String
 
 pub fn failures(Report) -> Int32
@@ -54,6 +56,10 @@ pub fn needs_attention(Report, Int32) -> Bool
 
 pub fn new_stream_diagnoser(DiagnoseConfig) -> StreamDiagnoser
 
+pub fn p_chart_limits(Double, Int32) -> PChartLimits
+
+pub fn p_chart_violations(Array[WindowStat], Double) -> Array[Int32]
+
 pub fn parse_event(String) -> Event?
 
 pub fn parse_events(Array[String]) -> ParseResult
@@ -65,6 +71,8 @@ pub fn render(Report) -> String
 pub fn render_calibration_record(Calibration) -> String
 
 pub fn render_diagnosis(Diagnosis) -> String
+
+pub fn render_diagnosis_html(Diagnosis) -> String
 
 pub fn render_diagnosis_json(Diagnosis) -> String
 
@@ -249,6 +257,13 @@ pub(all) struct LoadBalance {
   max_share : Double
   overloaded : Bool
   advice : String
+}
+
+#derive(@debug.Debug)
+pub(all) struct PChartLimits {
+  lower : Double
+  upper : Double
+  center : Double
 }
 
 #derive(@debug.Debug)

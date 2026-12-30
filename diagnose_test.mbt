@@ -694,3 +694,121 @@ test "quarantine csv export empty list is header only" {
     "barcode,failures,scans,failure_rate,first_failure_ts,last_failure_ts,span_secs,action\n",
   )
 }
+
+///|
+test "html report sections chart and escaping" {
+  // A hostile device id from a device log must render as text.
+  let lines = [
+    "@0 <script>alert(1)</script> ERR E03 PKG-1", "@10 <script>alert(1)</script> ERR E03 PKG-1",
+    "@20 <script>alert(1)</script> ERR E03 PKG-1", "@70 SCAN-02 OK PKG-2", "@80 SCAN-02 OK PKG-3",
+    // Barcode carrying every HTML-significant character.
+     "@90 SCAN-02 ERR E01 A&B\"C<D>'E", "@100 SCAN-02 ERR E01 A&B\"C<D>'E", "@110 SCAN-02 ERR E01 A&B\"C<D>'E",
+  ]
+  let d = @sortlog.diagnose(
+    @sortlog.parse_events(lines).events,
+    @sortlog.default_config(),
+  )
+  let html = @sortlog.render_diagnosis_html(d)
+  assert_true(html.has_prefix("<!DOCTYPE html>"))
+  assert_true(html.contains("<svg"))
+  assert_true(html.contains("<rect"))
+  assert_true(html.contains("根因假设"))
+  assert_true(html.contains("设备下钻"))
+  assert_true(html.contains("隔离复检"))
+  assert_true(html.contains("处置清单"))
+  assert_true(html.contains("结论置信度"))
+  // Escaped, never raw markup; the report itself ships no scripts.
+  assert_true(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+  assert_true(!html.contains("<script>alert"))
+  assert_true(!html.contains("<script"))
+  assert_true(html.contains("A&amp;B&quot;C&lt;D&gt;&#39;E"))
+  // Chart caps at the last 60 windows on long shifts.
+  let long_lines : Array[String] = []
+  for w in 0..<70 {
+    long_lines.push("@\{w * 60} SCAN-01 OK PKG-\{w}")
+  }
+  let long_html = @sortlog.render_diagnosis_html(
+    @sortlog.diagnose(
+      @sortlog.parse_events(long_lines).events,
+      @sortlog.default_config(),
+    ),
+  )
+  assert_true(long_html.contains(">W10<"))
+  assert_true(long_html.contains(">W69<"))
+}
+
+///|
+test "html report empty diagnosis is safe" {
+  let d = @sortlog.diagnose([], @sortlog.default_config())
+  let html = @sortlog.render_diagnosis_html(d)
+  assert_true(html.has_prefix("<!DOCTYPE html>"))
+  assert_true(html.contains("无带时间戳事件"))
+  assert_true(html.contains("无需处置"))
+  assert_true(html.has_suffix("</html>\n"))
+}
+
+///|
+test "p chart limits hand checked" {
+  // p=0.02, n=100: SE = sqrt(0.02*0.98/100) = 0.014 exactly,
+  // upper = 0.02 + 3*0.014 = 0.062, lower clamps to 0.
+  let limits = @sortlog.p_chart_limits(0.02, 100)
+  assert_true(approx(limits.center, 0.02, 0.0000001))
+  assert_true(approx(limits.upper, 0.062, 0.0000001))
+  assert_true(approx(limits.lower, 0.0, 0.0000001))
+  // p=0.5, n=100: SE = 0.05, limits 0.35 / 0.65.
+  let mid = @sortlog.p_chart_limits(0.5, 100)
+  assert_true(approx(mid.lower, 0.35, 0.0000001))
+  assert_true(approx(mid.upper, 0.65, 0.0000001))
+  // Degenerate sample sizes return the widest limits, never NaN.
+  let none = @sortlog.p_chart_limits(0.02, 0)
+  assert_true(approx(none.lower, 0.0, 0.0000001))
+  assert_true(approx(none.upper, 1.0, 0.0000001))
+  let neg = @sortlog.p_chart_limits(0.02, -5)
+  assert_true(approx(neg.upper, 1.0, 0.0000001))
+}
+
+///|
+test "p chart violations use per window sample size" {
+  // Baseline 2%, n=100 windows: upper limit 6.2%.
+  let windows = make_windows([0.02, 0.07, 0.06, 0.20, 0.02])
+  let violations = @sortlog.p_chart_violations(windows, 0.02)
+  @test.assert_eq(violations.length(), 2)
+  @test.assert_eq(violations[0], 1)
+  @test.assert_eq(violations[1], 3)
+  // Same 7% rate in a tiny window (n=10, upper ~15.3%) is noise.
+  let tiny : Array[@sortlog.WindowStat] = [
+    { index: 0, start_ts: 0, total: 10, failures: 1, rate: 0.10, },
+    { index: 1, start_ts: 60, total: 0, failures: 0, rate: 0.0, },
+  ]
+  @test.assert_eq(@sortlog.p_chart_violations(tiny, 0.02).length(), 0)
+  @test.assert_eq(@sortlog.p_chart_violations([], 0.02).length(), 0)
+}
+
+///|
+test "estimate change point locates level shift" {
+  // Five windows at 2%, then five at 20%: new regime starts at W5.
+  let shifted = make_windows([
+    0.02, 0.02, 0.02, 0.02, 0.02, 0.20, 0.20, 0.20, 0.20, 0.20,
+  ])
+  @test.assert_eq(@sortlog.estimate_change_point(shifted), Some(5))
+  // Flat series: nothing to localise.
+  let flat = make_windows([0.05, 0.05, 0.05, 0.05, 0.05, 0.05])
+  @test.assert_eq(@sortlog.estimate_change_point(flat), None)
+  // Too few windows / empty input.
+  @test.assert_eq(
+    @sortlog.estimate_change_point(make_windows([0.02, 0.20, 0.20])),
+    None,
+  )
+  @test.assert_eq(@sortlog.estimate_change_point([]), None)
+  // Empty windows inside the span are skipped, index stays truthful.
+  let with_gap : Array[@sortlog.WindowStat] = [
+    { index: 0, start_ts: 0, total: 100, failures: 2, rate: 0.02, },
+    { index: 1, start_ts: 60, total: 100, failures: 2, rate: 0.02, },
+    { index: 2, start_ts: 120, total: 0, failures: 0, rate: 0.0, },
+    { index: 3, start_ts: 180, total: 100, failures: 2, rate: 0.02, },
+    { index: 4, start_ts: 240, total: 100, failures: 20, rate: 0.20, },
+    { index: 5, start_ts: 300, total: 100, failures: 20, rate: 0.20, },
+    { index: 6, start_ts: 360, total: 100, failures: 20, rate: 0.20, },
+  ]
+  @test.assert_eq(@sortlog.estimate_change_point(with_gap), Some(4))
+}

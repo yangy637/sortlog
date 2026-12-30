@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.8.0 — 2026-12-30
+
+冲分包：新增离线 HTML 报告、SPC p 图与变点定位、属性测试与
+性能/复杂度文档。现有评分公式与 `Diagnosis` 结构体不变，
+新功能均为独立公开 API。
+
+- HTML 离线报告导出 `render_diagnosis_html`（`html_report.mbt`）：
+  零依赖单文件（内联 CSS、无脚本、无外部资源），含总览指标、
+  结论置信度、窗口失败率 SVG 柱状图（最后 60 窗，坐标防除零）、
+  根因假设/设备下钻/隔离名单三表与处置清单；设备名、条码、
+  证据等用户数据全部 HTML 转义（`<script>` 注入有回归测试）。
+  CLI `--html [日志文件]` 输出到 stdout，与
+  `--json`/`--compare`/`--quarantine-csv`/`--bench` 互斥；
+  `examples/expected/sample_shift.html` 为实跑预期文件。
+- SPC 统计过程控制（`spc.mbt`）：`p_chart_limits` 三西格玛
+  p 图控制限 `p ± 3·sqrt(p(1-p)/n)`（钳制 [0,1]，n<=0 返回
+  最宽限不产生 NaN）、`p_chart_violations` 逐窗用自身样本量
+  判定超上控制限的窗口、`estimate_change_point` 累积偏差法
+  定位失败率水平跳变窗口（<4 非空窗或全平返回 None）。
+  公式与局限写入 docs/algorithms.md。
+- 属性/不变式测试 `property_test.mbt`：确定性 LCG 生成多组
+  随机事件流（不同规模/失败率/设备数），断言失败率与 Wilson
+  区间、根因评分范围与降序、流式=批量、隔离名单规则、
+  JSON/HTML 导出良构等不变式。
+- 性能与复杂度文档：docs/benchmarks.md 新增 1k/10k/100k/1M
+  四档端到端实测表（2026-12-30，含启动开销说明）与核心算法
+  复杂度表（解析/窗口/设备下钻/流式内存/渲染，以代码为准，
+  含插入排序逆序最坏 O(n²) 的诚实标注）。
+- 测试 99 → 109；库行覆盖率 1047/1093 = 95.8%（实测，
+  spc.mbt 27/27）。
+
 ## 0.7.2 — 2026-12-30
 
 Gemini 通读源码审计后的小修复包（逐项独立核实后采纳，
