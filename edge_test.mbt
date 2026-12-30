@@ -1054,3 +1054,59 @@ test "edge deterministic malformed log stream never crashes" {
     @sortlog.render_quarantine_csv(batch).has_prefix("barcode,failures,"),
   )
 }
+
+///|
+test "trend forecast refuses astronomical crossing time" {
+  // Slope 1e-6/window from a 2% base: crossing the 10% line would
+  // take ~80000 windows. Beyond the 10000-window cap this is no
+  // effective rising trend, not a forecast.
+  let windows : Array[@sortlog.WindowStat] = []
+  for i in 0..<4 {
+    windows.push({
+      index: i,
+      start_ts: i * 60,
+      total: 1000000,
+      failures: 20000 + i,
+      rate: 0.02 + i.to_double() * 0.000001,
+    })
+  }
+  let f = @sortlog.forecast_trend(windows, 0.10)
+  assert_true(!f.will_cross)
+  @test.assert_eq(f.windows_to_threshold, None)
+}
+
+///|
+test "json export carries the same action items as text report" {
+  let lines : Array[String] = []
+  for i in 0..<12 {
+    lines.push("@\{i * 10} SCAN-01 ERR E03 LOOP")
+  }
+  for i in 0..<20 {
+    lines.push("@\{200 + i * 10} SCAN-02 OK PKG-\{i}")
+  }
+  let d = @sortlog.diagnose(
+    @sortlog.parse_events(lines).events,
+    @sortlog.default_config(),
+  )
+  let text = @sortlog.render_diagnosis(d)
+  let json = @sortlog.render_diagnosis_json(d)
+  assert_true(json.contains("\"action_items\":["))
+  // Top hypothesis action and quarantine item appear in both.
+  assert_true(text.contains(d.hypotheses[0].action))
+  assert_true(json.contains(d.hypotheses[0].action))
+  assert_true(text.contains("隔离复检名单中"))
+  assert_true(json.contains("隔离复检名单中"))
+  assert_true(json.contains("人工复检后再放行"))
+}
+
+///|
+test "jsonl with backslash escapes is malformed, not misread" {
+  let escaped = "{\"ts\":200,\"device\":\"SC\\\"AN\",\"status\":\"ERR\",\"code\":\"E01\",\"barcode\":\"PKG-3\"}"
+  @test.assert_eq(@sortlog.parse_event(escaped), None)
+  let parsed = @sortlog.parse_events([
+    escaped, "{\"ts\":201,\"device\":\"SCAN-02\",\"status\":\"ERR\",\"code\":\"E01\",\"barcode\":\"PKG-4\"}",
+  ])
+  @test.assert_eq(parsed.malformed, 1)
+  @test.assert_eq(parsed.events.length(), 1)
+  @test.assert_eq(parsed.events[0].barcode, "PKG-4")
+}

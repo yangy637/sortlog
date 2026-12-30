@@ -3,7 +3,7 @@
 [![CI](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml/badge.svg)](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/yangy637/sortlog/blob/main/LICENSE)
 [![MoonBit](https://img.shields.io/badge/MoonBit-moonc%20%3E%3D%201.0.0--rc3-orange.svg)](https://www.moonbitlang.com)
-[![Tests](https://img.shields.io/badge/tests-96%20passing-brightgreen.svg)](#测试与-ci)
+[![Tests](https://img.shields.io/badge/tests-99%20passing-brightgreen.svg)](#测试与-ci)
 [![Coverage](https://img.shields.io/badge/library%20coverage-95.7%25-brightgreen.svg)](#测试与-ci)
 
 [English README](https://github.com/yangy637/sortlog/blob/main/README.en.md) · [在线演示](https://yangy637.github.io/sortlog/web/) · [性能基准](https://github.com/yangy637/sortlog/blob/main/docs/benchmarks.md)
@@ -79,7 +79,7 @@ Wilson区间/z检验  趋势预测      负载熵/基尼 · EAN-13校验
                    ▼
         Diagnosis ──► 文本报告（含ASCII趋势图+处置清单）
                   ──► Markdown 导出（交接班文档）
-                  ──► JSON 导出（接入交接班/工单系统）
+                  ──► JSON 导出（含 action_items 处置清单，接入交接班/工单系统）
 ```
 
 清晰边界：只做扫码日志诊断这一件事；不连设备、不存个人信息、
@@ -106,7 +106,7 @@ moon test
 
 ```bash
 moon run cmd/main   # 内置样例：扫描头渐进脏污 + 重复失败包裹
-moon test           # 96 个测试
+moon test           # 99 个测试
 ```
 
 样例真实输出（本机实跑，未改动）：
@@ -239,7 +239,8 @@ ERR <错误码> <条码>                         旧格式：失败
   小样本不盲目给高分结论。
 - **趋势预测**：窗口失败率对窗口序号做最小二乘回归，报告斜率与 R²，
   预测达到 `alert_rate`（默认 10%）还需几个窗口；无上升趋势时
-  明确返回不预测，不编造时间。
+  明确返回不预测，不编造时间。预计超过 10000 个窗口
+  （1 分钟窗约 7 天）同样视为无有效上升趋势，不外推天文数字。
 - **负载均衡**：设备负载分布的 Shannon 熵（归一化，1=完全均匀）与
   基尼系数（0=均匀）；最大负载超过均分 1.5 倍且占比 >40% 判过载，
   给出分流建议。
@@ -305,7 +306,7 @@ moon fmt --check
 moon test
 ```
 
-96 个测试（黑盒 + 白盒，wasm/wasm-gc/js/native 四目标全过）覆盖：四种格式解析与数据质量、EAN-13、
+99 个测试（黑盒 + 白盒，wasm/wasm-gc/js/native 四目标全过）覆盖：四种格式解析与数据质量、EAN-13、
 重复包裹、窗口、漂移（渐进检出/稳定不误报）、Wilson/z 检验
 （小样本不显著）、趋势（上升预测/平坦不预测）、四类根因与
 均匀失败反例、负载均衡、设备下钻（漂移设备定位/无设备字段/流式一致）、
@@ -317,7 +318,7 @@ EAN-13 边界、CSV/JSONL 畸形、窗口整分钟边界、Wilson n=0、配置�
 、敌意输入渲染（控制字符/竖线/反引号不破 JSON 与 Markdown 表）、
 结论置信度标注、4000 行确定性畸形日志抗崩（计数守恒、流式=批量）
 与 CLI 参数解析测试。行覆盖率（`moon coverage analyze`，2026-12-30 实测）：库代码
-950/993 = 95.7%（diagnose.mbt 789/817、compare.mbt 90/99、sortlog.mbt 71/77；
+962/1005 = 95.7%（diagnose.mbt 801/829、compare.mbt 90/99、sortlog.mbt 71/77；
 CLI 入口多为目标门控文件 IO，不计入库覆盖率）。GitHub Actions CI 在 push/PR 时跑
 `moon check --deny-warn`、`moon build`、格式检查与 `moon test`（含 `--release`）。
 

@@ -292,7 +292,14 @@ fn parse_csv_event(line : String) -> Event? {
 ///|
 /// JSON Lines subset: flat object with string/number values, no escapes.
 /// Keys: ts (number), device, status, code, barcode (strings).
+/// A backslash means the line uses JSON string escapes, which this
+/// subset parser cannot tokenise correctly (an escaped quote would
+/// shift every following field). Reject it honestly as malformed
+/// instead of silently misreading device/status/barcode.
 fn parse_json_event(line : String) -> Event? {
+  if line.contains("\\") {
+    return None
+  }
   let tokens = split_fields(line, "\"")
   let mut ts = -1
   let mut device = ""
@@ -987,12 +994,28 @@ pub fn forecast_trend(
     }
   } else {
     let cross_x = (threshold - intercept) / slope
-    {
-      slope,
-      intercept,
-      r_squared: r2,
-      will_cross: true,
-      windows_to_threshold: Some(dmax(0.0, cross_x - last_x)),
+    let wait = dmax(0.0, cross_x - last_x)
+    if wait > 10000.0 {
+      // Cap: a barely-rising slope (e.g. 2e-7/window) extrapolates
+      // to an astronomical crossing time. Beyond 10000 windows
+      // (about 7 days of 1-minute windows) the linear fit carries
+      // no actionable signal, so report no effective rising trend
+      // instead of inventing a crossing date.
+      {
+        slope,
+        intercept,
+        r_squared: r2,
+        will_cross: false,
+        windows_to_threshold: None,
+      }
+    } else {
+      {
+        slope,
+        intercept,
+        r_squared: r2,
+        will_cross: true,
+        windows_to_threshold: Some(wait),
+      }
     }
   }
 }
@@ -1871,6 +1894,32 @@ fn confidence_label(level : String) -> String {
 }
 
 ///|
+/// The disposition checklist shared by the text report and the JSON
+/// export (`action_items`), in priority order: top root-cause action,
+/// quarantine re-check, drift follow-up, load rebalancing. Empty
+/// when nothing needs doing (the text report then says so).
+fn action_items(d : Diagnosis) -> Array[String] {
+  let items : Array[String] = []
+  if d.hypotheses.length() > 0 {
+    items.push(d.hypotheses[0].action)
+  }
+  if d.repeats.length() > 0 {
+    items.push(
+      "隔离复检名单中\{d.repeats.length()}件包裹，人工复检后再放行",
+    )
+  }
+  if d.drift.triggered {
+    items.push(
+      "漂移已触发：处理后观察后续窗口CUSUM是否回落，未回落继续升级",
+    )
+  }
+  if d.load.overloaded {
+    items.push(d.load.advice)
+  }
+  items
+}
+
+///|
 /// Render a diagnosis as a plain-text report for shift handover.
 pub fn render_diagnosis(d : Diagnosis) -> String {
   let lines : Array[String] = []
@@ -1949,29 +1998,12 @@ pub fn render_diagnosis(d : Diagnosis) -> String {
   lines.push("负载建议: \{d.load.advice}")
   lines.push(render_window_chart(d.windows))
   lines.push("处置清单:")
-  let mut step = 1
-  if d.hypotheses.length() > 0 {
-    lines.push("  \{step}. \{d.hypotheses[0].action}")
-    step += 1
-  }
-  if d.repeats.length() > 0 {
-    lines.push(
-      "  \{step}. 隔离复检名单中\{d.repeats.length()}件包裹，人工复检后再放行",
-    )
-    step += 1
-  }
-  if d.drift.triggered {
-    lines.push(
-      "  \{step}. 漂移已触发：处理后观察后续窗口CUSUM是否回落，未回落继续升级",
-    )
-    step += 1
-  }
-  if d.load.overloaded {
-    lines.push("  \{step}. \{d.load.advice}")
-    step += 1
-  }
-  if step == 1 {
+  let items = action_items(d)
+  if items.length() == 0 {
     lines.push("  无需处置，保持观察")
+  }
+  for i, item in items {
+    lines.push("  \{i + 1}. \{item}")
   }
   let mut text = ""
   for i, line in lines {
@@ -2113,7 +2145,14 @@ pub fn render_diagnosis_json(d : Diagnosis) -> String {
     None => "null"
   }
   let conf = diagnosis_confidence(d)
-  "{\"total\":\{d.total},\"failures\":\{d.failures},\"malformed\":\{d.malformed},\"failure_rate\":\{num4(d.failure_rate)},\"ci95\":{\"low\":\{num4(d.ci.low)},\"high\":\{num4(d.ci.high)}},\"confidence\":{\"level\":\"\{conf.level}\",\"reason\":\"\{json_escape(conf.reason)}\",\"ci_width\":\{num4(conf.ci_width)}},\"invalid_barcode_failures\":\{d.invalid_barcode_failures},\"drift\":{\"level\":\"\{level}\",\"triggered\":\{d.drift.triggered},\"window_index\":\{d.drift.window_index},\"ewma\":\{num4(d.drift.ewma)},\"cusum\":\{num4(d.drift.cusum)}},\"device_drifts\":[\{devs}],\"hypotheses\":[\{hyps}],\"quarantine\":[\{reps}],\"load\":{\"device_count\":\{d.load.device_count},\"normalized_entropy\":\{num4(d.load.normalized_entropy)},\"gini\":\{num4(d.load.gini)},\"max_device\":\"\{json_escape(d.load.max_device)}\",\"max_share\":\{num4(d.load.max_share)},\"overloaded\":\{d.load.overloaded}},\"trend\":{\"slope\":\{num4(d.trend.slope)},\"r_squared\":\{num4(d.trend.r_squared)},\"windows_to_threshold\":\{trend_windows}}}"
+  let mut actions = ""
+  for i, item in action_items(d) {
+    if i > 0 {
+      actions = actions + ","
+    }
+    actions = actions + "\"\{json_escape(item)}\""
+  }
+  "{\"total\":\{d.total},\"failures\":\{d.failures},\"malformed\":\{d.malformed},\"failure_rate\":\{num4(d.failure_rate)},\"ci95\":{\"low\":\{num4(d.ci.low)},\"high\":\{num4(d.ci.high)}},\"confidence\":{\"level\":\"\{conf.level}\",\"reason\":\"\{json_escape(conf.reason)}\",\"ci_width\":\{num4(conf.ci_width)}},\"invalid_barcode_failures\":\{d.invalid_barcode_failures},\"drift\":{\"level\":\"\{level}\",\"triggered\":\{d.drift.triggered},\"window_index\":\{d.drift.window_index},\"ewma\":\{num4(d.drift.ewma)},\"cusum\":\{num4(d.drift.cusum)}},\"device_drifts\":[\{devs}],\"hypotheses\":[\{hyps}],\"quarantine\":[\{reps}],\"load\":{\"device_count\":\{d.load.device_count},\"normalized_entropy\":\{num4(d.load.normalized_entropy)},\"gini\":\{num4(d.load.gini)},\"max_device\":\"\{json_escape(d.load.max_device)}\",\"max_share\":\{num4(d.load.max_share)},\"overloaded\":\{d.load.overloaded}},\"trend\":{\"slope\":\{num4(d.trend.slope)},\"r_squared\":\{num4(d.trend.r_squared)},\"windows_to_threshold\":\{trend_windows}},\"action_items\":[\{actions}]}"
 }
 
 ///|

@@ -3,7 +3,7 @@
 [![CI](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml/badge.svg)](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![MoonBit](https://img.shields.io/badge/MoonBit-moonc%20%3E%3D%201.0.0--rc3-orange.svg)](https://www.moonbitlang.com)
-[![Tests](https://img.shields.io/badge/tests-96%20passing-brightgreen.svg)](#tests--ci)
+[![Tests](https://img.shields.io/badge/tests-99%20passing-brightgreen.svg)](#tests--ci)
 [![Coverage](https://img.shields.io/badge/library%20coverage-95.7%25-brightgreen.svg)](#tests--ci)
 
 [中文 README](README.md) · [Live demo (static page)](web/index.html) ·
@@ -80,7 +80,7 @@ Wilson/z-test    trend forecast    load entropy/Gini · EAN-13 check
                    ▼
         Diagnosis ──► text report (ASCII trend chart + actions)
                   ──► Markdown export (handover document)
-                  ──► JSON export (ticket systems)
+                  ──► JSON export (incl. action_items checklist, for ticket systems)
         compare_shifts(A, B) ──► verdict + device health deltas
                                  (text / JSON)
 ```
@@ -111,7 +111,7 @@ moon test
 
 ```bash
 moon run cmd/main   # built-in sample: dirtying scanner + repeat parcel
-moon test           # 96 tests
+moon test           # 99 tests
 ```
 
 Library use:
@@ -157,7 +157,8 @@ Full formulas and parameter table: [docs/algorithms.md](docs/algorithms.md).
   "do not inspect only one device" (regression-tested).
 - **Statistics**: Wilson score interval for the true failure rate;
   pooled two-proportion z-test for device/shift differences;
-  least-squares trend forecast that refuses to forecast flat data.
+  least-squares trend forecast that refuses to forecast flat data
+  (or crossings more than 10000 windows out).
 - **Load balance**: normalized entropy + Gini over chute/device
   volumes with overload diversion advice.
 - **Calibration**: `calibrate_baseline` derives baseline/CUSUM
@@ -185,7 +186,7 @@ moon fmt --check
 moon test
 ```
 
-96 tests (blackbox + whitebox, wasm/wasm-gc/js/native) covering:
+99 tests (blackbox + whitebox, wasm/wasm-gc/js/native) covering:
 four-format parsing and data quality, EAN-13, repeat parcels,
 windows, drift (gradual detection / stable no-false-alarm), Wilson
 and z-tests (small samples not significant), trend (rising
@@ -201,7 +202,7 @@ labelling, a 4000-line deterministic malformed-log soak test
 (count conservation, streaming = batch), and 35
 degenerate-input cases in `edge_test.mbt`.
 Library line coverage (`moon coverage analyze`):
-950/993 = 95.7% (diagnose.mbt 789/817, compare.mbt 90/99,
+962/1005 = 95.7% (diagnose.mbt 801/829, compare.mbt 90/99,
 sortlog.mbt 71/77; CLI entry excluded as it is mostly target-gated
 file IO). GitHub Actions CI runs check, build, format check,
 tests (including `--release`) on Ubuntu + Windows, plus a coverage
