@@ -157,3 +157,40 @@ test "cli parse bench mode and conflicts" {
   @test.assert_eq(lines[0], bench_lines()[0])
   @test.assert_eq(lines[99999], bench_lines()[99999])
 }
+
+///|
+test "cli parse html modes and conflicts" {
+  match parse_cli(["main.wasm", "--html"]) {
+    HtmlSample => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--sample", "--html"]) {
+    HtmlSample => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--html", "shift.log"]) {
+    HtmlFile("shift.log") => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--html", "--json"]) {
+    Bad(_) => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--html", "--compare", "a.log", "b.log"]) {
+    Bad(_) => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--html", "--quarantine-csv"]) {
+    Bad(_) => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--html", "--bench"]) {
+    Bad(_) => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--html", "a.log", "b.log"]) {
+    Bad(_) => ()
+    _ => assert_true(false)
+  }
+  assert_true(usage().contains("--html"))
+}
