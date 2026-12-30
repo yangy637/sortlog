@@ -1,10 +1,12 @@
 # GitHub Pages 部署说明
 
 演示页是 `web/index.html` 单文件静态页（无外部依赖，本地双击
-也能开）。仓库当前**尚未开启** Pages，下面的活链接在开启并
-实际打开验证前不要对外公布。
+也能开）。**已上线**：https://yangy637.github.io/sortlog/web/
+（`main` 分支 `/ (root)` 部署，演示页在子路径 `/web/`）。
+改完 `web/index.html` 推送到 `main` 后 Pages 自动重新部署，
+等 1–2 分钟打开地址确认新版生效。
 
-## 开启步骤（仓库所有者操作，约 2 分钟）
+## 开启方法（备查，重建仓库时用）
 
 1. 打开 https://github.com/yangy637/sortlog → Settings → Pages。
 2. Build and deployment → Source 选 **Deploy from a branch**。
@@ -12,7 +14,7 @@
    （GitHub 文件夹下拉只有 `/ (root)` 与 `/docs`，没有 `/web`；
    选 root 时演示页在子路径 `/web/`。）
 4. 等 1–2 分钟，打开 https://yangy637.github.io/sortlog/web/
-   确认加载、四场景可跑，再把 README 的演示链接换成该地址。
+   确认加载、四场景可跑。
 
 ## 为什么不用 Actions 部署
 
