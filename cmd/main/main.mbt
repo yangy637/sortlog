@@ -26,6 +26,7 @@ enum Cli {
   Compare(String, String, Bool)
   QuarantineSample
   QuarantineFile(String)
+  Bench
   Bad(String)
 }
 
@@ -41,9 +42,10 @@ fn usage() -> String {
   "  moon run cmd/main -- --compare A.log B.log\n" +
   "                                       对比两班日志（A上一班 B本班）\n" +
   "  moon run cmd/main -- --json --compare A.log B.log\n" +
+  "                                       班次对比（JSON）\n" +
   "  moon run cmd/main -- --quarantine-csv [日志文件]\n" +
   "                                       只导出隔离复检名单 CSV（无文件则用样例）\n" +
-  "                                       班次对比（JSON）\n" +
+  "  moon run cmd/main -- --bench         一键性能基准（内置10万行确定性日志）\n" +
   "  moon run cmd/main -- --help          显示本说明\n" +
   "日志每行一条扫码事件，支持 legacy / extended(@时间 设备) / CSV / JSONL 格式，可混排。"
 }
@@ -67,6 +69,7 @@ fn parse_cli(args : Array[String]) -> Cli {
   let mut sample = false
   let mut compare = false
   let mut quarantine_csv = false
+  let mut bench = false
   let mut file : String? = None
   let mut file2 : String? = None
   while i < args.length() {
@@ -78,6 +81,7 @@ fn parse_cli(args : Array[String]) -> Cli {
       "--sample" => sample = true
       "--compare" => compare = true
       "--quarantine-csv" => quarantine_csv = true
+      "--bench" => bench = true
       "--" => ()
       _ =>
         if arg.has_prefix("-") {
@@ -94,9 +98,16 @@ fn parse_cli(args : Array[String]) -> Cli {
   if quarantine_csv && (json || compare) {
     return Bad("--quarantine-csv 不能与 --json / --compare 同时使用")
   }
+  if bench && (json || compare || quarantine_csv || sample) {
+    return Bad(
+      "--bench 不能与 --json / --compare / --quarantine-csv / --sample 同时使用",
+    )
+  }
   match (file, file2) {
     (Some(a), Some(b)) =>
-      if sample {
+      if bench {
+        Bad("--bench 不接受日志文件（内置生成10万行）")
+      } else if sample {
         Bad("--sample 不能与日志文件同时使用")
       } else if compare {
         Compare(a, b, json)
@@ -104,7 +115,9 @@ fn parse_cli(args : Array[String]) -> Cli {
         Bad("两个日志文件需要 --compare")
       }
     (Some(path), None) =>
-      if sample {
+      if bench {
+        Bad("--bench 不接受日志文件（内置生成10万行）")
+      } else if sample {
         Bad("--sample 不能与日志文件同时使用")
       } else if quarantine_csv {
         QuarantineFile(path)
@@ -114,7 +127,9 @@ fn parse_cli(args : Array[String]) -> Cli {
         LogFile(path, json)
       }
     (None, _) =>
-      if compare {
+      if bench {
+        Bench
+      } else if compare {
         Bad("--compare 需要两个日志文件（A上一班 B本班）")
       } else if quarantine_csv {
         QuarantineSample
@@ -217,6 +232,65 @@ fn print_comparison(
 }
 
 ///|
+/// Deterministic benchmark log: 100k extended-format lines over
+/// three scanners. SCAN-01 dirties gradually (failure share grows
+/// with time), the other two stay near 2%; a fixed modular pattern
+/// decides failures, so every run and every target generates the
+/// identical input — no RNG seed to argue about. Barcodes cycle
+/// through 50k ids so the per-barcode table and eviction path are
+/// exercised, and timestamps ascend so windows span ~2.8 hours.
+fn bench_lines() -> Array[String] {
+  let lines : Array[String] = []
+  for i in 0..<100000 {
+    let ts = i / 10
+    let device = match i % 3 {
+      0 => "SCAN-01"
+      1 => "SCAN-02"
+      _ => "SCAN-03"
+    }
+    // Failure threshold per mille: SCAN-01 climbs 20 -> 200 over the
+    // run, healthy scanners stay at 20.
+    let threshold = if i % 3 == 0 { 20 + i * 180 / 100000 } else { 20 }
+    let failed = (i * 37 + 11) % 1000 < threshold
+    let barcode = "PKG-\{i % 50000}"
+    if failed {
+      lines.push("@\{ts} \{device} ERR E03 \{barcode}")
+    } else {
+      lines.push("@\{ts} \{device} OK \{barcode}")
+    }
+  }
+  lines
+}
+
+///|
+/// One-command reproducible benchmark: generate the deterministic
+/// 100k-line log, run the full parse + diagnose pipeline, and print
+/// throughput. Timing uses @env.now() (millisecond wall clock,
+/// available on wasm/js/wasm-gc/native); generation time is excluded.
+fn run_bench() -> Unit {
+  let lines = bench_lines()
+  let start = @env.now()
+  let diagnosis = diagnose_lines(lines)
+  let elapsed_ms = (@env.now() - start).to_int()
+  let shown_ms = if elapsed_ms < 1 { 1 } else { elapsed_ms }
+  println(
+    "sortlog 性能基准（内置确定性日志，parse + diagnose 全流程）",
+  )
+  println(
+    "行数: \{lines.length()}  解析事件: \{diagnosis.total}  异常行: \{diagnosis.malformed}",
+  )
+  println(
+    "失败: \{diagnosis.failures}  隔离名单: \{diagnosis.repeats.length()} 件  设备: \{diagnosis.device_drifts.length()} 台",
+  )
+  println(
+    "耗时: \{elapsed_ms} ms  吞吐: \{lines.length() * 1000 / shown_ms} 行/秒",
+  )
+  println(
+    "复现: moon run cmd/main -- --bench（输入确定性生成，各目标结果一致）",
+  )
+}
+
+///|
 fn run_sample(json : Bool) -> Unit {
   print_report(
     sample_lines(),
@@ -246,6 +320,7 @@ async fn main {
     Help => println(usage())
     Sample(json) => run_sample(json)
     QuarantineSample => print_quarantine_csv(sample_lines())
+    Bench => run_bench()
     Bad(message) => {
       println("错误: \{message}")
       println(usage())
@@ -295,6 +370,7 @@ fn main {
     Help => println(usage())
     Sample(json) => run_sample(json)
     QuarantineSample => print_quarantine_csv(sample_lines())
+    Bench => run_bench()
     Bad(message) => {
       println("错误: \{message}")
       println(usage())

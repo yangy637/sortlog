@@ -132,3 +132,28 @@ test "cli parse quarantine csv modes" {
   }
   assert_true(usage().contains("--quarantine-csv"))
 }
+
+///|
+test "cli parse bench mode and conflicts" {
+  match parse_cli(["main.wasm", "--bench"]) {
+    Bench => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--bench", "--json"]) {
+    Bad(_) => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--bench", "shift.log"]) {
+    Bad(_) => ()
+    _ => assert_true(false)
+  }
+  match parse_cli(["main.wasm", "--bench", "--quarantine-csv"]) {
+    Bad(_) => ()
+    _ => assert_true(false)
+  }
+  assert_true(usage().contains("--bench"))
+  let lines = bench_lines()
+  @test.assert_eq(lines.length(), 100000)
+  @test.assert_eq(lines[0], bench_lines()[0])
+  @test.assert_eq(lines[99999], bench_lines()[99999])
+}
