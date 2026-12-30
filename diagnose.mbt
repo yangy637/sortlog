@@ -98,17 +98,37 @@ fn dmax(a : Double, b : Double) -> Double {
 }
 
 ///|
+/// Rendering guard: NaN (e.g. from an out-of-range API input that
+/// slipped past a clamp) must never reach a report as garbage digits,
+/// and infinities / absurd magnitudes are clamped so the fixed-point
+/// formatters below cannot overflow Int32/Int64.
+fn finite_clamped(x : Double) -> Double {
+  if x != x {
+    0.0
+  } else if x > 1000000000.0 {
+    1000000000.0
+  } else if x < -1000000000.0 {
+    -1000000000.0
+  } else {
+    x
+  }
+}
+
+///|
 /// Format a ratio as a percentage with one decimal, e.g. 0.123 -> "12.3%".
 fn pct(x : Double) -> String {
-  let tenths = (x * 1000.0 + 0.5).to_int()
-  "\{tenths / 10}.\{tenths % 10}%"
+  let v = finite_clamped(x)
+  let tenths = (dabs(v) * 1000.0 + 0.5).to_int()
+  let sign = if v < 0.0 && tenths > 0 { "-" } else { "" }
+  "\{sign}\{tenths / 10}.\{tenths % 10}%"
 }
 
 ///|
 /// Format a Double with two decimals, e.g. 1.234 -> "1.23", -0.5 -> "-0.50".
 fn num2(x : Double) -> String {
-  let sign = if x < 0.0 { "-" } else { "" }
-  let hundredths = (dabs(x) * 100.0 + 0.5).to_int()
+  let v = finite_clamped(x)
+  let hundredths = (dabs(v) * 100.0 + 0.5).to_int()
+  let sign = if v < 0.0 && hundredths > 0 { "-" } else { "" }
   let frac = hundredths % 100
   let frac_text = if frac < 10 { "0\{frac}" } else { "\{frac}" }
   "\{sign}\{hundredths / 100}.\{frac_text}"
@@ -141,6 +161,9 @@ fn parse_uint(text : String) -> Int32? {
   for c in text {
     let d = digit_value(c)
     if d < 0 {
+      return None
+    }
+    if value > (2147483647 - d) / 10 {
       return None
     }
     value = value * 10 + d
@@ -280,14 +303,17 @@ fn parse_json_event(line : String) -> Event? {
   while i < tokens.length() {
     let key = tokens[i]
     if key == "ts" && i + 1 < tokens.length() {
-      // Next token looks like ":123," — keep only digits.
-      let mut digits = ""
-      for c in tokens[i + 1] {
-        if digit_value(c) >= 0 {
-          digits = digits + c.to_string()
-        }
+      // Next token looks like ":123," or ":123}". Parse it exactly:
+      // a negative or fractional ts is not a valid timestamp and must
+      // stay untimed (-1), never silently become a positive one.
+      let mut raw = tokens[i + 1].trim().to_owned()
+      if raw.has_prefix(":") {
+        raw = raw[1:].to_owned().trim().to_owned()
       }
-      match parse_uint(digits) {
+      if raw.has_suffix(",") || raw.has_suffix("}") {
+        raw = raw[:raw.length() - 1].to_owned().trim().to_owned()
+      }
+      match parse_uint(raw) {
         Some(v) => ts = v
         None => ()
       }
@@ -506,16 +532,30 @@ fn barcode_stat_new(barcode : String) -> BarcodeStat {
 fn barcode_stat_add(stat : BarcodeStat, ev : Event) -> Unit {
   stat.scans += 1
   if !ev.ok {
-    if stat.first_failure_ts < 0 {
-      stat.first_failure_ts = ev.ts
-    }
-    if stat.last_failure_ts >= 0 && ev.ts >= stat.last_failure_ts {
-      let gap = ev.ts - stat.last_failure_ts
-      if stat.min_failure_gap < 0 || gap < stat.min_failure_gap {
-        stat.min_failure_gap = gap
+    if ev.ts >= 0 {
+      // Keep the true earliest/latest failure timestamps even when
+      // events arrive out of order or an untimed legacy failure is
+      // mixed in: overwriting last_failure_ts with an earlier (or
+      // -1) value would corrupt the quarantine span and the
+      // short-loop gap. The gap uses the distance to the previous
+      // timed failure, which is exact for ordered input.
+      if stat.first_failure_ts < 0 || ev.ts < stat.first_failure_ts {
+        stat.first_failure_ts = ev.ts
+      }
+      if stat.last_failure_ts >= 0 {
+        let gap = if ev.ts >= stat.last_failure_ts {
+          ev.ts - stat.last_failure_ts
+        } else {
+          stat.last_failure_ts - ev.ts
+        }
+        if stat.min_failure_gap < 0 || gap < stat.min_failure_gap {
+          stat.min_failure_gap = gap
+        }
+      }
+      if ev.ts > stat.last_failure_ts {
+        stat.last_failure_ts = ev.ts
       }
     }
-    stat.last_failure_ts = ev.ts
     stat.failures += 1
   }
 }
@@ -781,6 +821,17 @@ pub fn wilson_interval(
   if total <= 0 {
     return { low: 0.0, high: 1.0, center: 0.0, }
   }
+  // Clamp out-of-range inputs instead of returning NaN: failures
+  // outside [0, total] would make p*(1-p) negative, and a
+  // non-positive/NaN z is not a confidence level.
+  let z = if z > 0.0 { z } else { 1.96 }
+  let failures = if failures < 0 {
+    0
+  } else if failures > total {
+    total
+  } else {
+    failures
+  }
   let n = total.to_double()
   let p = failures.to_double() / n
   let z2 = z * z
@@ -813,6 +864,22 @@ pub fn compare_rates(
 ) -> RateComparison {
   if total_a <= 0 || total_b <= 0 {
     return { rate_a: 0.0, rate_b: 0.0, z: 0.0, significant: false, }
+  }
+  // Clamp out-of-range failure counts so rates stay in [0, 1] and
+  // the pooled standard error can never go NaN.
+  let failures_a = if failures_a < 0 {
+    0
+  } else if failures_a > total_a {
+    total_a
+  } else {
+    failures_a
+  }
+  let failures_b = if failures_b < 0 {
+    0
+  } else if failures_b > total_b {
+    total_b
+  } else {
+    failures_b
   }
   let na = total_a.to_double()
   let nb = total_b.to_double()
@@ -1754,6 +1821,56 @@ fn alert_label(level : AlertLevel) -> String {
 }
 
 ///|
+/// How much weight the diagnosis conclusions can carry, derived from
+/// sample size and the Wilson interval width. Root-cause scores are
+/// evidence weights, not probabilities; on a small sample they must
+/// not be read as firm conclusions, so every export labels this.
+#derive(Debug)
+pub(all) struct DiagnosisConfidence {
+  level : String
+  reason : String
+  ci_width : Double
+}
+
+///|
+/// Confidence thresholds: below 200 scans the engine already refuses
+/// baseline calibration as untrustworthy, and a Wilson width above
+/// 20 percentage points means the true failure rate is barely pinned
+/// down — either makes the diagnosis low-confidence. Below 1000
+/// scans or a width above 10 points is medium; otherwise high.
+pub fn diagnosis_confidence(d : Diagnosis) -> DiagnosisConfidence {
+  let width = d.ci.high - d.ci.low
+  if d.total < 200 || width > 0.20 {
+    {
+      level: "low",
+      reason: "样本量\{d.total}次扫描，Wilson区间宽\{pct(width)}，根因评分仅供参考、不要据此下定论",
+      ci_width: width,
+    }
+  } else if d.total < 1000 || width > 0.10 {
+    {
+      level: "medium",
+      reason: "样本量\{d.total}次扫描，Wilson区间宽\{pct(width)}，结论方向可信、精确数值仍有不确定性",
+      ci_width: width,
+    }
+  } else {
+    {
+      level: "high",
+      reason: "样本量\{d.total}次扫描，Wilson区间宽\{pct(width)}",
+      ci_width: width,
+    }
+  }
+}
+
+///|
+fn confidence_label(level : String) -> String {
+  match level {
+    "low" => "低"
+    "medium" => "中"
+    _ => "高"
+  }
+}
+
+///|
 /// Render a diagnosis as a plain-text report for shift handover.
 pub fn render_diagnosis(d : Diagnosis) -> String {
   let lines : Array[String] = []
@@ -1763,6 +1880,10 @@ pub fn render_diagnosis(d : Diagnosis) -> String {
   )
   lines.push(
     "真实失败率95%置信区间: \{pct(d.ci.low)} ~ \{pct(d.ci.high)}",
+  )
+  let conf = diagnosis_confidence(d)
+  lines.push(
+    "结论置信度: \{confidence_label(conf.level)}（\{conf.reason}）",
   )
   if d.malformed > 0 {
     lines.push("格式异常行: \{d.malformed}")
@@ -1897,14 +2018,33 @@ pub fn root_cause_code(cause : RootCause) -> String {
 
 ///|
 fn json_escape(text : String) -> String {
+  // RFC 8259: quote, backslash and every control character below
+  // U+0020 must be escaped. Device ids and barcodes come from device
+  // logs and can carry tabs / CR / other control bytes; emitting
+  // them raw would produce invalid JSON that strict parsers reject.
+  let hex = "0123456789abcdef"
   let mut out = ""
   for c in text {
+    let code = c.to_int()
     if c == '"' {
       out = out + "\\\""
     } else if c == '\\' {
       out = out + "\\\\"
-    } else if c == '\n' {
+    } else if code == 8 {
+      out = out + "\\b"
+    } else if code == 9 {
+      out = out + "\\t"
+    } else if code == 10 {
       out = out + "\\n"
+    } else if code == 12 {
+      out = out + "\\f"
+    } else if code == 13 {
+      out = out + "\\r"
+    } else if code < 32 {
+      out = out +
+        "\\u00" +
+        hex[code / 16:code / 16 + 1].to_owned() +
+        hex[code % 16:code % 16 + 1].to_owned()
     } else {
       out = out + c.to_string()
     }
@@ -1915,9 +2055,14 @@ fn json_escape(text : String) -> String {
 ///|
 /// Fixed 4-decimal rendering for JSON numbers (deterministic output).
 fn num4(x : Double) -> String {
-  let sign = if x < 0.0 { "-" } else { "" }
-  let scaled = (dabs(x) * 10000.0 + 0.5).to_int()
-  let frac = scaled % 10000
+  // Int64 scaling: windows_to_threshold can legitimately reach
+  // ~1e6 (a barely-rising trend), whose 4-decimal scaling overflows
+  // Int32 and would render as invalid JSON. NaN/infinity are
+  // clamped by finite_clamped; -0.0000 is normalised to 0.0000.
+  let v = finite_clamped(x)
+  let scaled = (dabs(v) * 10000.0 + 0.5).to_int64()
+  let sign = if v < 0.0 && scaled > 0 { "-" } else { "" }
+  let frac = (scaled % 10000).to_int()
   let mut frac_text = "\{frac}"
   while frac_text.length() < 4 {
     frac_text = "0" + frac_text
@@ -1967,16 +2112,20 @@ pub fn render_diagnosis_json(d : Diagnosis) -> String {
     Some(w) => num4(w)
     None => "null"
   }
-  "{\"total\":\{d.total},\"failures\":\{d.failures},\"malformed\":\{d.malformed},\"failure_rate\":\{num4(d.failure_rate)},\"ci95\":{\"low\":\{num4(d.ci.low)},\"high\":\{num4(d.ci.high)}},\"invalid_barcode_failures\":\{d.invalid_barcode_failures},\"drift\":{\"level\":\"\{level}\",\"triggered\":\{d.drift.triggered},\"window_index\":\{d.drift.window_index},\"ewma\":\{num4(d.drift.ewma)},\"cusum\":\{num4(d.drift.cusum)}},\"device_drifts\":[\{devs}],\"hypotheses\":[\{hyps}],\"quarantine\":[\{reps}],\"load\":{\"device_count\":\{d.load.device_count},\"normalized_entropy\":\{num4(d.load.normalized_entropy)},\"gini\":\{num4(d.load.gini)},\"max_device\":\"\{json_escape(d.load.max_device)}\",\"max_share\":\{num4(d.load.max_share)},\"overloaded\":\{d.load.overloaded}},\"trend\":{\"slope\":\{num4(d.trend.slope)},\"r_squared\":\{num4(d.trend.r_squared)},\"windows_to_threshold\":\{trend_windows}}}"
+  let conf = diagnosis_confidence(d)
+  "{\"total\":\{d.total},\"failures\":\{d.failures},\"malformed\":\{d.malformed},\"failure_rate\":\{num4(d.failure_rate)},\"ci95\":{\"low\":\{num4(d.ci.low)},\"high\":\{num4(d.ci.high)}},\"confidence\":{\"level\":\"\{conf.level}\",\"reason\":\"\{json_escape(conf.reason)}\",\"ci_width\":\{num4(conf.ci_width)}},\"invalid_barcode_failures\":\{d.invalid_barcode_failures},\"drift\":{\"level\":\"\{level}\",\"triggered\":\{d.drift.triggered},\"window_index\":\{d.drift.window_index},\"ewma\":\{num4(d.drift.ewma)},\"cusum\":\{num4(d.drift.cusum)}},\"device_drifts\":[\{devs}],\"hypotheses\":[\{hyps}],\"quarantine\":[\{reps}],\"load\":{\"device_count\":\{d.load.device_count},\"normalized_entropy\":\{num4(d.load.normalized_entropy)},\"gini\":\{num4(d.load.gini)},\"max_device\":\"\{json_escape(d.load.max_device)}\",\"max_share\":\{num4(d.load.max_share)},\"overloaded\":\{d.load.overloaded}},\"trend\":{\"slope\":\{num4(d.trend.slope)},\"r_squared\":\{num4(d.trend.r_squared)},\"windows_to_threshold\":\{trend_windows}}}"
 }
 
 ///|
 /// RFC 4180 field escaping: quote when the field contains a comma,
-/// quote or newline, doubling embedded quotes. Barcodes come from
+/// quote, CR or LF, doubling embedded quotes. Barcodes come from
 /// device logs, so they must never be able to break the column layout
 /// (or smuggle extra rows) of the exported quarantine list.
 fn csv_escape(text : String) -> String {
-  if !(text.contains(",") || text.contains("\"") || text.contains("\n")) {
+  if !(text.contains(",") ||
+    text.contains("\"") ||
+    text.contains("\n") ||
+    text.contains("\r")) {
     return text
   }
   let mut out = "\""
@@ -2021,6 +2170,45 @@ pub fn render_quarantine_csv(d : Diagnosis) -> String {
 }
 
 ///|
+/// Escape log-derived text (device ids, evidence, actions) for a
+/// Markdown table cell: a raw "|" would split the cell into extra
+/// columns and a raw newline would break the row, so both are
+/// neutralised. Backslashes are doubled first so an input ending in
+/// "\" cannot escape the cell delimiter we add.
+fn md_escape(text : String) -> String {
+  let mut out = ""
+  for c in text {
+    if c == '\\' {
+      out = out + "\\\\"
+    } else if c == '|' {
+      out = out + "\\|"
+    } else if c == '\n' || c == '\r' {
+      out = out + " "
+    } else {
+      out = out + c.to_string()
+    }
+  }
+  out
+}
+
+///|
+/// Escape a barcode for a Markdown code span: backticks and newlines
+/// would end the span / break the list item.
+fn md_code_escape(text : String) -> String {
+  let mut out = ""
+  for c in text {
+    if c == '`' {
+      out = out + "'"
+    } else if c == '\n' || c == '\r' {
+      out = out + " "
+    } else {
+      out = out + c.to_string()
+    }
+  }
+  out
+}
+
+///|
 /// Export the diagnosis as Markdown for shift-handover documents.
 pub fn render_diagnosis_markdown(d : Diagnosis) -> String {
   let mut text = "# 分拣扫码故障诊断报告\n\n"
@@ -2030,6 +2218,9 @@ pub fn render_diagnosis_markdown(d : Diagnosis) -> String {
   text = text + "| 失败率 | \{pct(d.failure_rate)} |\n"
   text = text +
     "| 真实失败率95%置信区间 | \{pct(d.ci.low)} ~ \{pct(d.ci.high)} |\n"
+  let conf = diagnosis_confidence(d)
+  text = text +
+    "| 结论置信度 | \{confidence_label(conf.level)}（\{md_escape(conf.reason)}） |\n"
   text = text +
     "| 漂移等级 | \{alert_label(d.drift.level)}（EWMA \{pct(d.drift.ewma)}，CUSUM \{num2(d.drift.cusum)}） |\n"
   text = text +
@@ -2043,7 +2234,7 @@ pub fn render_diagnosis_markdown(d : Diagnosis) -> String {
       "\n## 根因排序\n\n| 排名 | 根因 | 评分 | 证据 | 处置 |\n|---|---|---|---|---|\n"
     for i, h in d.hypotheses {
       text = text +
-        "| \{i + 1} | \{root_cause_label(h.cause)} | \{num2(h.score)} | \{h.evidence} | \{h.action} |\n"
+        "| \{i + 1} | \{root_cause_label(h.cause)} | \{num2(h.score)} | \{md_escape(h.evidence)} | \{md_escape(h.action)} |\n"
     }
   }
   if d.device_drifts.length() > 0 {
@@ -2056,7 +2247,7 @@ pub fn render_diagnosis_markdown(d : Diagnosis) -> String {
         "-"
       }
       text = text +
-        "| \{dev.device} | \{dev.total} | \{dev.failures} | \{pct(dev.rate)} | \{pct(dev.drift.ewma)} | \{num2(dev.drift.cusum)} | \{alert_label(dev.drift.level)} | \{trigger} |\n"
+        "| \{md_escape(dev.device)} | \{dev.total} | \{dev.failures} | \{pct(dev.rate)} | \{pct(dev.drift.ewma)} | \{num2(dev.drift.cusum)} | \{alert_label(dev.drift.level)} | \{trigger} |\n"
     }
   }
   text = text + "\n## 隔离复检名单\n\n"
@@ -2065,11 +2256,11 @@ pub fn render_diagnosis_markdown(d : Diagnosis) -> String {
   } else {
     for r in d.repeats {
       text = text +
-        "- `\{r.barcode}` 失败\{r.failures}次/共扫描\{r.scans}次\n"
+        "- `\{md_code_escape(r.barcode)}` 失败\{r.failures}次/共扫描\{r.scans}次\n"
     }
   }
   text = text +
-    "\n## 负载均衡\n\n设备\{d.load.device_count}台，归一化熵\{num2(d.load.normalized_entropy)}，基尼系数\{num2(d.load.gini)}，最大负载\{d.load.max_device}占\{pct(d.load.max_share)}。\{d.load.advice}。\n"
+    "\n## 负载均衡\n\n设备\{d.load.device_count}台，归一化熵\{num2(d.load.normalized_entropy)}，基尼系数\{num2(d.load.gini)}，最大负载\{md_escape(d.load.max_device)}占\{pct(d.load.max_share)}。\{md_escape(d.load.advice)}。\n"
   text
 }
 

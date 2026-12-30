@@ -36,6 +36,8 @@ pub fn diagnose(Array[Event], DiagnoseConfig) -> Diagnosis
 
 pub fn diagnose_root_causes(Array[Event]) -> Array[Hypothesis]
 
+pub fn diagnosis_confidence(Diagnosis) -> DiagnosisConfidence
+
 pub fn ean13_check_digit(String) -> Int32?
 
 pub fn empty_report() -> Report
@@ -200,6 +202,13 @@ pub(all) struct Diagnosis {
   load : LoadBalance
   trend : TrendForecast
   tracked_barcodes : Int32
+}
+
+#derive(@debug.Debug)
+pub(all) struct DiagnosisConfidence {
+  level : String
+  reason : String
+  ci_width : Double
 }
 
 #derive(@debug.Debug)

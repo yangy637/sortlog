@@ -843,3 +843,214 @@ test "edge calibration sample and window boundaries" {
   assert_true(edge_approx(cal.config.cusum_allowance, 0.005, 0.0001))
   assert_true(edge_approx(cal.config.cusum_threshold, 0.04, 0.0001))
 }
+
+///|
+test "edge hostile device and barcode rendering stays valid" {
+  // Device ids / barcodes come from device logs: tabs, CR, pipes and
+  // backticks must not break JSON, the Markdown table or the CSV.
+  let events : Array[@sortlog.Event] = [
+    {
+      ts: 0,
+      device: "SC\tAN|01",
+      barcode: "PKG`1\r2",
+      ok: false,
+      reason: Some(@sortlog.ScannerDirty),
+    },
+    {
+      ts: 60,
+      device: "SC\tAN|01",
+      barcode: "PKG`1\r2",
+      ok: false,
+      reason: Some(@sortlog.ScannerDirty),
+    },
+    {
+      ts: 120,
+      device: "SC\tAN|01",
+      barcode: "PKG`1\r2",
+      ok: false,
+      reason: Some(@sortlog.ScannerDirty),
+    },
+  ]
+  let d = @sortlog.diagnose(events, @sortlog.default_config())
+  let json = @sortlog.render_diagnosis_json(d)
+  assert_true(json.contains("SC\\tAN|01"))
+  assert_true(!json.contains("\t"))
+  assert_true(!json.contains("\r"))
+  let md = @sortlog.render_diagnosis_markdown(d)
+  assert_true(md.contains("SC\tAN\\|01"))
+  assert_true(md.contains("`PKG'1 2`"))
+  let csv = @sortlog.render_quarantine_csv(d)
+  assert_true(csv.contains("\"PKG`1\r2\",3,3,"))
+}
+
+///|
+test "edge out-of-order and untimed repeat failures keep true span" {
+  // Failures fed newest-first plus an untimed legacy failure: the
+  // quarantine entry must keep earliest/latest timed failures
+  // instead of overwriting them with an earlier or -1 timestamp.
+  let events : Array[@sortlog.Event] = [
+    {
+      ts: 1000,
+      device: "SCAN-01",
+      barcode: "PKG-X",
+      ok: false,
+      reason: Some(@sortlog.NoRead),
+    },
+    {
+      ts: 100,
+      device: "SCAN-01",
+      barcode: "PKG-X",
+      ok: false,
+      reason: Some(@sortlog.NoRead),
+    },
+    {
+      ts: -1,
+      device: "",
+      barcode: "PKG-X",
+      ok: false,
+      reason: Some(@sortlog.NoRead),
+    },
+  ]
+  let d = @sortlog.diagnose(events, @sortlog.default_config())
+  @test.assert_eq(d.repeats.length(), 1)
+  @test.assert_eq(d.repeats[0].first_failure_ts, 100)
+  @test.assert_eq(d.repeats[0].last_failure_ts, 1000)
+  let csv = @sortlog.render_quarantine_csv(d)
+  assert_true(csv.contains("PKG-X,3,3,1.0000,100,1000,900,"))
+}
+
+///|
+test "edge json negative or fractional ts stays untimed" {
+  let neg = @sortlog.parse_event(
+    "{\"ts\":-5,\"device\":\"SCAN-01\",\"status\":\"OK\",\"barcode\":\"PKG-1\"}",
+  )
+  match neg {
+    Some(ev) => @test.assert_eq(ev.ts, -1)
+    None => assert_true(false)
+  }
+  let frac = @sortlog.parse_event(
+    "{\"ts\":1.5,\"device\":\"SCAN-01\",\"status\":\"OK\",\"barcode\":\"PKG-1\"}",
+  )
+  match frac {
+    Some(ev) => @test.assert_eq(ev.ts, -1)
+    None => assert_true(false)
+  }
+  let huge = @sortlog.parse_event("@99999999999999999 SCAN-01 OK PKG-1")
+  assert_true(huge == None)
+}
+
+///|
+test "edge wilson and compare_rates clamp out-of-range inputs" {
+  let ci = @sortlog.wilson_interval(15, 10, 1.96)
+  assert_true(ci.low >= 0.0 && ci.low <= ci.high && ci.high <= 1.0)
+  let ci2 = @sortlog.wilson_interval(-3, 10, 0.0)
+  assert_true(ci2.low >= 0.0 && ci2.high <= 1.0)
+  let cmp = @sortlog.compare_rates(15, 10, 0, 10)
+  assert_true(cmp.z == cmp.z)
+  assert_true(cmp.rate_a <= 1.0)
+  let cmp0 = @sortlog.compare_rates(0, 0, 5, 0)
+  @test.assert_eq(cmp0.z, 0.0)
+  assert_true(!cmp0.significant)
+}
+
+///|
+test "edge diagnosis confidence labels small samples low" {
+  let small = @sortlog.diagnose(
+    @sortlog.parse_events([
+      "@0 SCAN-01 ERR E03 PKG-1", "@1 SCAN-01 OK PKG-2", "@2 SCAN-01 OK PKG-3",
+    ]).events,
+    @sortlog.default_config(),
+  )
+  let conf = @sortlog.diagnosis_confidence(small)
+  @test.assert_eq(conf.level, "low")
+  assert_true(@sortlog.render_diagnosis(small).contains("结论置信度: 低"))
+  assert_true(
+    @sortlog.render_diagnosis_json(small).contains(
+      "\"confidence\":{\"level\":\"low\"",
+    ),
+  )
+  assert_true(
+    @sortlog.render_diagnosis_markdown(small).contains("结论置信度 | 低"),
+  )
+  // 2000 scans at a stable 2% failure rate: narrow interval, high.
+  let big_lines : Array[String] = []
+  for i in 0..<2000 {
+    if i % 50 == 0 {
+      big_lines.push("@\{i} SCAN-01 ERR E03 PKG-\{i}")
+    } else {
+      big_lines.push("@\{i} SCAN-01 OK PKG-\{i}")
+    }
+  }
+  let big = @sortlog.diagnose(
+    @sortlog.parse_events(big_lines).events,
+    @sortlog.default_config(),
+  )
+  @test.assert_eq(@sortlog.diagnosis_confidence(big).level, "high")
+  assert_true(@sortlog.render_diagnosis(big).contains("结论置信度: 高"))
+}
+
+///|
+test "edge deterministic malformed log stream never crashes" {
+  // LCG-generated dirty stream: truncated lines, garbage, swapped
+  // fields, unknown codes, overlong lines and blanks mixed with
+  // valid events in all four formats. Parsing, batch diagnosis and
+  // streaming must all survive, counts must conserve, and streaming
+  // must agree with batch on the same input.
+  let lines : Array[String] = []
+  let mut state = 42421
+  let mut blank = 0
+  for i in 0..<4000 {
+    state = (state * 25173 + 13849) % 65536
+    let pick = state % 10
+    if pick == 0 {
+      lines.push("")
+      blank += 1
+    } else if pick == 1 {
+      lines.push("GARBAGE \{state} ???")
+    } else if pick == 2 {
+      lines.push("@\{i} SCAN-0\{i % 3} ERR E99 PKG-\{i % 97}")
+    } else if pick == 3 {
+      lines.push("ERR")
+    } else if pick == 4 {
+      let mut long_line = "@\{i} SCAN-01 OK "
+      for _ in 0..<40 {
+        long_line = long_line + "XXXXXXXXXXXXXXXXXXXX"
+      }
+      lines.push(long_line)
+    } else if pick == 5 {
+      lines.push("\{i},SCAN-0\{i % 3},ERR,E0\{1 + i % 4},PKG-\{i % 97}")
+    } else if pick == 6 {
+      lines.push(
+        "{\"ts\":\{i},\"device\":\"SCAN-0\{i % 3}\",\"status\":\"ERR\",\"code\":\"E03\",\"barcode\":\"PKG-\{i % 97}\"}",
+      )
+    } else if pick == 7 {
+      lines.push("OK PKG-\{i % 97}")
+    } else if pick == 8 {
+      lines.push("@notanumber SCAN-01 OK PKG-1")
+    } else {
+      lines.push("@\{i} SCAN-0\{i % 3} OK PKG-\{i % 97}")
+    }
+  }
+  let parsed = @sortlog.parse_events(lines)
+  @test.assert_eq(parsed.total_lines, 4000 - blank)
+  @test.assert_eq(parsed.events.length() + parsed.malformed, parsed.total_lines)
+  let batch = @sortlog.diagnose(parsed.events, @sortlog.default_config())
+  @test.assert_eq(batch.total, parsed.events.length())
+  let stream = @sortlog.new_stream_diagnoser(@sortlog.default_config())
+  for line in lines {
+    stream.feed_line(line) |> ignore
+  }
+  let streamed = stream.finish()
+  @test.assert_eq(streamed.total, batch.total)
+  @test.assert_eq(streamed.failures, batch.failures)
+  @test.assert_eq(streamed.malformed, parsed.malformed)
+  @test.assert_eq(streamed.repeats.length(), batch.repeats.length())
+  @test.assert_eq(streamed.device_drifts.length(), batch.device_drifts.length())
+  // Every export renders without crashing on the dirty result.
+  assert_true(@sortlog.render_diagnosis(batch).length() > 0)
+  assert_true(@sortlog.render_diagnosis_json(batch).contains("\"total\":"))
+  assert_true(@sortlog.render_diagnosis_markdown(batch).contains("置信度"))
+  assert_true(
+    @sortlog.render_quarantine_csv(batch).has_prefix("barcode,failures,"),
+  )
+}

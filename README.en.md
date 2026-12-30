@@ -3,8 +3,8 @@
 [![CI](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml/badge.svg)](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![MoonBit](https://img.shields.io/badge/MoonBit-moonc%20%3E%3D%201.0.0--rc3-orange.svg)](https://www.moonbitlang.com)
-[![Tests](https://img.shields.io/badge/tests-85%20passing-brightgreen.svg)](#tests--ci)
-[![Coverage](https://img.shields.io/badge/library%20coverage-95.2%25-brightgreen.svg)](#tests--ci)
+[![Tests](https://img.shields.io/badge/tests-96%20passing-brightgreen.svg)](#tests--ci)
+[![Coverage](https://img.shields.io/badge/library%20coverage-95.7%25-brightgreen.svg)](#tests--ci)
 
 [中文 README](README.md) · [Live demo (static page)](web/index.html) ·
 [Benchmarks](docs/benchmarks.md) · [Algorithms](docs/algorithms.md)
@@ -55,6 +55,7 @@ moon run cmd/main -- examples/uniform_failure.log
 moon run cmd/main -- --json examples/label_problem.log
 moon run cmd/main -- --compare examples/healthy.log examples/uniform_failure.log
 moon run cmd/main -- --quarantine-csv examples/sample_shift.log > quarantine.csv
+moon run cmd/main -- --bench   # one-command benchmark: built-in deterministic 100k-line log
 moon run cmd/main -- --help
 ```
 
@@ -110,7 +111,7 @@ moon test
 
 ```bash
 moon run cmd/main   # built-in sample: dirtying scanner + repeat parcel
-moon test           # 85 tests
+moon test           # 96 tests
 ```
 
 Library use:
@@ -184,7 +185,7 @@ moon fmt --check
 moon test
 ```
 
-85 tests (blackbox + whitebox, wasm/wasm-gc/js/native) covering:
+96 tests (blackbox + whitebox, wasm/wasm-gc/js/native) covering:
 four-format parsing and data quality, EAN-13, repeat parcels,
 windows, drift (gradual detection / stable no-false-alarm), Wilson
 and z-tests (small samples not significant), trend (rising
@@ -194,9 +195,13 @@ streaming-vs-batch agreement, barcode-table eviction cap,
 calibration (healthy accepted / small and faulty rejected),
 shift comparison (worsened/improved/unchanged/insufficient-data,
 appeared/disappeared devices, health-score formula), CLI parsing,
-and 29 degenerate-input cases in `edge_test.mbt`.
+hostile-input rendering (control characters / pipes / backticks
+cannot break JSON or Markdown tables), diagnosis-confidence
+labelling, a 4000-line deterministic malformed-log soak test
+(count conservation, streaming = batch), and 35
+degenerate-input cases in `edge_test.mbt`.
 Library line coverage (`moon coverage analyze`):
-846/889 = 95.2% (diagnose.mbt 685/713, compare.mbt 90/99,
+950/993 = 95.7% (diagnose.mbt 789/817, compare.mbt 90/99,
 sortlog.mbt 71/77; CLI entry excluded as it is mostly target-gated
 file IO). GitHub Actions CI runs check, build, format check,
 tests (including `--release`) on Ubuntu + Windows, plus a coverage
