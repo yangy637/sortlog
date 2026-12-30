@@ -138,7 +138,7 @@
   <footer>
     <p>说明：本页的 JavaScript 是为浏览器演示而复刻的核心规则（解析、集中度归一化、
       根因评分、EAN-13 校验、EWMA/CUSUM 等），与 MoonBit 库共用同一套公式；
-      <strong>权威实现是 MoonBit 库本身</strong>（含流式诊断、参数标定、Markdown/JSON 导出等完整功能），
+      <strong>权威实现是 MoonBit 库本身</strong>（含流式诊断、参数标定、Markdown/JSON/CSV 导出、班次对比等完整功能；本页含隔离名单 CSV 下载与班次对比演示版），
       见仓库 <a href="https://github.com/yangy637/sortlog">https://github.com/yangy637/sortlog</a>。
       样例数据为构造数据。根因评分是可解释的证据加权，不是因果证明，阈值需用现场日志标定。</p>
   </footer>
@@ -153,6 +153,7 @@ var REASON_LABELS = { E01: "条码破损", E02: "姿态不正", E03: "扫描头�
 var CONFIG = {
   windowSecs: 60,          // 时间窗口秒数
   repeatMinFailures: 3,    // 重复失败隔离阈值
+  repeatWindowSecs: 300,   // 短时回流判定间隔（秒）
   baselineRate: 0.02,      // 正常失败率基线
   cusumAllowance: 0.01,    // CUSUM 容忍量
   cusumThreshold: 0.10,    // CUSUM 告警阈值
@@ -258,12 +259,12 @@ function windowRates(events) {
       if (!buckets[w]) buckets[w] = { total: 0, failures: 0 };
       buckets[w].total++; if (!e.ok) buckets[w].failures++;
     });
-    Object.keys(buckets).map(Number).sort(function (a, b) { return a - b; })
-      .forEach(function (w) {
-        var b = buckets[w];
-        windows.push({ label: "W" + w, total: b.total, failures: b.failures,
-                       rate: b.total ? b.failures / b.total : 0 });
-      });
+    var maxW = Math.max.apply(null, Object.keys(buckets).map(Number));
+    for (var w = 0; w <= maxW; w++) {
+      var b = buckets[w] || { total: 0, failures: 0 };
+      windows.push({ label: "W" + w, total: b.total, failures: b.failures,
+                     rate: b.total ? b.failures / b.total : 0 });
+    }
   } else if (events.length) {
     var nWin = Math.min(12, events.length);
     var size = Math.ceil(events.length / nWin);
@@ -279,16 +280,22 @@ function windowRates(events) {
 
 /* EWMA + 单侧 CUSUM 漂移（与库同参数） */
 function detectDrift(windows) {
-  var ewma = windows.length ? windows[0].rate : 0, cusum = 0, trigger = -1, peak = 0;
+  /* 与库 detect_drift 一致：EWMA 从基线起步，空窗口跳过；
+     严重 = CUSUM>2×阈值或（已触发且 EWMA 高出基线 4×容忍量+阈值）；
+     警告 = 已触发或 CUSUM>阈值/2。 */
+  var ewma = CONFIG.baselineRate, cusum = 0, trigger = -1, peak = 0;
   windows.forEach(function (w, i) {
-    if (i > 0) ewma = CONFIG.ewmaAlpha * w.rate + (1 - CONFIG.ewmaAlpha) * ewma;
+    if (!w.total) return;
+    ewma = CONFIG.ewmaAlpha * w.rate + (1 - CONFIG.ewmaAlpha) * ewma;
     cusum = Math.max(0, cusum + w.rate - CONFIG.baselineRate - CONFIG.cusumAllowance);
     if (trigger < 0 && cusum > CONFIG.cusumThreshold) trigger = i;
     peak = Math.max(peak, w.rate);
   });
-  return { ewma: ewma, cusum: cusum, triggerWindow: trigger, peakRate: peak,
-           level: cusum > CONFIG.cusumThreshold * 3 ? "严重"
-                : cusum > CONFIG.cusumThreshold ? "告警" : "正常" };
+  var level = (cusum > 2 * CONFIG.cusumThreshold ||
+      (trigger >= 0 && ewma > CONFIG.baselineRate + 4 * CONFIG.cusumAllowance + CONFIG.cusumThreshold))
+    ? "严重"
+    : (trigger >= 0 || cusum > CONFIG.cusumThreshold / 2) ? "警告" : "正常";
+  return { ewma: ewma, cusum: cusum, triggerWindow: trigger, peakRate: peak, level: level };
 }
 
 /* 主诊断：计数 / 设备集中度（均匀基线归一化）/ 原因 / 重复包裹 / EAN / 根因评分 */
@@ -310,9 +317,21 @@ function diagnose(events) {
       byReason[code] = (byReason[code] || 0) + 1;
       if (checkEan13(e.barcode) === "invalid") invalidEanFailures++;
     }
-    if (!byBarcode[e.barcode]) byBarcode[e.barcode] = { barcode: e.barcode, total: 0, failures: 0 };
-    byBarcode[e.barcode].total++;
-    if (!e.ok) byBarcode[e.barcode].failures++;
+    if (!byBarcode[e.barcode]) byBarcode[e.barcode] = { barcode: e.barcode, total: 0, failures: 0,
+      firstFailureTs: null, lastFailureTs: null, minGap: null };
+    var bs = byBarcode[e.barcode];
+    bs.total++;
+    if (!e.ok) {
+      bs.failures++;
+      if (e.ts !== null && e.ts !== undefined) {
+        if (bs.firstFailureTs === null || e.ts < bs.firstFailureTs) bs.firstFailureTs = e.ts;
+        if (bs.lastFailureTs !== null) {
+          var gap = Math.abs(e.ts - bs.lastFailureTs);
+          if (bs.minGap === null || gap < bs.minGap) bs.minGap = gap;
+        }
+        if (bs.lastFailureTs === null || e.ts > bs.lastFailureTs) bs.lastFailureTs = e.ts;
+      }
+    }
   });
 
   var devices = Object.keys(byDevice).map(function (k) {
@@ -326,13 +345,15 @@ function diagnose(events) {
      失败均匀分布 → 0；全部集中一台 → 1。这是评审探过的反例防线。 */
   var failDevices = devices.filter(function (d) { return d.failures > 0; });
   var hhi = failDevices.reduce(function (s, d) { return s + d.failureShare * d.failureShare; }, 0);
+  var deviceFailures = failDevices.reduce(function (s, d) { return s + d.failures; }, 0);
   var concentration = 0;
-  if (failDevices.length === 1) concentration = 1;
+  if (failDevices.length === 1) concentration = devices.length >= 2 ? 1 : 0.5;
   else if (failDevices.length > 1)
     concentration = Math.max(0, (hhi - 1 / failDevices.length) / (1 - 1 / failDevices.length));
   var topDevice = devices.length ? devices[0] : null;
   var topShare = topDevice ? topDevice.failureShare : 0;
-  var dispersion = failures ? 1 - topShare : 0;
+  /* 与库一致：分散度 = 1 - 归一化集中度（无设备失败时取中性 0.5） */
+  var dispersion = deviceFailures > 0 ? 1 - concentration : 0.5;
 
   var reasons = Object.keys(byReason).map(function (code) {
     return { code: code, label: REASON_LABELS[code] || "未知原因",
@@ -354,15 +375,17 @@ function diagnose(events) {
   var pct = function (x) { return (x * 100).toFixed(1) + "%"; };
   var causes = [
     { key: "single-device", name: "单设备故障（清洁/检修扫描头）",
-      score: concentration * (0.55 + 0.45 * scannerShare),
+      score: deviceFailures > 0 ? concentration * (0.55 + 0.45 * scannerShare)
+                                : 0.30 * scannerShare,
       evidence: topDevice
         ? "失败最集中的设备 " + topDevice.device + " 占全部失败 " + pct(topShare) +
           "，扫描头类失败(E03+E04)占 " + pct(scannerShare) +
           "，设备集中度HHI=" + hhi.toFixed(2) + "（归一化集中度 " + concentration.toFixed(2) + "，0=均匀分散）"
         : "无设备字段，无法定位单台设备",
-      action: concentration < 0.05 && failDevices.length > 1
-        ? "失败在各设备间均匀分布，不建议只检修某一台——先按全线/面单方向排查"
-        : topDevice ? "清洁并检修 " + topDevice.device + " 扫描头，复测后再放行" : "补充设备字段后重跑" },
+      action: !topDevice ? "日志补设备字段后再定位，逐台清洁扫描头排查"
+        : concentration < 0.20
+        ? "失败未集中于单台设备，不建议只检修某一台；全线清洁扫描头后复测"
+        : "清洁并检修 " + topDevice.device + " 扫描头，复测后再放行" },
     { key: "label-batch", name: "面单批次问题（条码印刷/破损）",
       score: 0.65 * e01Share + 0.20 * invalidShare + 0.15 * dispersion * e01Share,
       evidence: "条码破损(E01)占失败 " + pct(e01Share) + "，其中校验位无效条码占失败 " +
@@ -377,21 +400,37 @@ function diagnose(events) {
              0.30 * dispersion * (1 - topReasonShare) +
              0.30 * timeAgg * (1 - topReasonShare),
       evidence: "整体失败率 " + pct(rate) + "，失败时间聚集度(最忙窗口占比) " + pct(timeAgg) +
-                "，最高原因占比 " + pct(topReasonShare),
+                "，无单一主导原因(最高原因占比 " + pct(topReasonShare) + ")",
       action: "全线排查：电源/网络/上游供件与多设备状态一起查" }
   ].sort(function (a, b) { return b.score - a.score; });
 
   var repeats = Object.keys(byBarcode).map(function (k) { return byBarcode[k]; })
-    .filter(function (b) { return b.failures >= CONFIG.repeatMinFailures; })
-    .sort(function (a, b) { return b.failures - a.failures; });
+    .filter(function (b) {
+      return b.failures >= CONFIG.repeatMinFailures ||
+        (b.failures >= 2 && b.minGap !== null && b.minGap <= CONFIG.repeatWindowSecs);
+    })
+    .sort(function (a, b) {
+      return b.failures - a.failures || (a.barcode < b.barcode ? -1 : 1);
+    });
   var invalidBarcodes = {};
   events.forEach(function (e) {
     if (checkEan13(e.barcode) === "invalid") invalidBarcodes[e.barcode] = true;
   });
 
+  var wilson = wilsonInterval(failures, total);
+  var ciWidth = wilson[1] - wilson[0];
+  var confidence = (total < 200 || ciWidth > 0.20)
+    ? { level: "low", label: "低",
+        reason: "样本量" + total + "次扫描，Wilson区间宽" + pct(ciWidth) + "，根因评分仅供参考、不要据此下定论" }
+    : (total < 1000 || ciWidth > 0.10)
+    ? { level: "medium", label: "中",
+        reason: "样本量" + total + "次扫描，Wilson区间宽" + pct(ciWidth) + "，结论方向可信、精确数值仍有不确定性" }
+    : { level: "high", label: "高",
+        reason: "样本量" + total + "次扫描，Wilson区间宽" + pct(ciWidth) };
   return {
     total: total, failures: failures, successes: total - failures, rate: rate,
-    wilson: wilsonInterval(failures, total),
+    confidence: confidence,
+    wilson: wilson,
     devices: devices, concentration: concentration, hhi: hhi,
     topDevice: topDevice, topShare: topShare, dispersion: dispersion,
     reasons: reasons, windows: windows, drift: detectDrift(windows),
@@ -399,6 +438,70 @@ function diagnose(events) {
     invalidEanFailures: invalidEanFailures,
     invalidBarcodes: Object.keys(invalidBarcodes)
   };
+}
+
+/* 隔离名单 CSV（与库 render_quarantine_csv 同表头/转义规则） */
+function csvEscape(text) {
+  text = String(text);
+  if (!/[,\"\r\n]/.test(text)) return text;
+  return '"' + text.replace(/"/g, '""') + '"';
+}
+function quarantineCsv(d) {
+  var out = "barcode,failures,scans,failure_rate,first_failure_ts,last_failure_ts,span_secs,action\n";
+  d.repeats.forEach(function (b) {
+    var first = b.firstFailureTs === null ? -1 : b.firstFailureTs;
+    var last = b.lastFailureTs === null ? -1 : b.lastFailureTs;
+    var span = (first >= 0 && last >= first) ? String(last - first) : "";
+    out += csvEscape(b.barcode) + "," + b.failures + "," + b.total + "," +
+      (b.total ? b.failures / b.total : 0).toFixed(4) + "," +
+      first + "," + last + "," + span + ",quarantine_recheck\n";
+  });
+  return out;
+}
+
+/* 两比例 z 检验（与库 compare_rates 一致，含越界钳制） */
+function compareRates(fa, ta, fb, tb) {
+  if (ta <= 0 || tb <= 0) return { rateA: 0, rateB: 0, z: 0, significant: false };
+  fa = Math.min(Math.max(fa, 0), ta);
+  fb = Math.min(Math.max(fb, 0), tb);
+  var ra = fa / ta, rb = fb / tb;
+  var pooled = (fa + fb) / (ta + tb);
+  if (pooled <= 0 || pooled >= 1)
+    return { rateA: ra, rateB: rb, z: 0, significant: false };
+  var se = Math.sqrt(pooled * (1 - pooled) * (1 / ta + 1 / tb));
+  var z = (ra - rb) / se;
+  return { rateA: ra, rateB: rb, z: z, significant: Math.abs(z) > 1.96 };
+}
+
+/* 班次对比（演示版：结论/z 检验与库一致；设备健康分只含失败率项，
+   库版另含漂移惩罚，见 README 班次对比一节） */
+function compareShifts(a, b) {
+  var cmp = compareRates(a.failures, a.total, b.failures, b.total);
+  var verdict = (a.total === 0 || b.total === 0) ? "数据不足"
+    : !cmp.significant ? "无显著变化"
+    : cmp.rateB < cmp.rateA ? "改善（失败率显著下降）" : "恶化（失败率显著上升）";
+  var names = {};
+  a.devices.forEach(function (d) { names[d.device] = true; });
+  b.devices.forEach(function (d) { names[d.device] = true; });
+  var score = function (d) {
+    return d ? Math.max(0, Math.min(100, 100 - 200 * d.rate)) : null;
+  };
+  var devices = Object.keys(names).map(function (name) {
+    var da = a.devices.filter(function (d) { return d.device === name; })[0] || null;
+    var db = b.devices.filter(function (d) { return d.device === name; })[0] || null;
+    return { device: name, presentA: !!da, presentB: !!db,
+             rateA: da ? da.rate : null, rateB: db ? db.rate : null,
+             scoreA: score(da), scoreB: score(db) };
+  }).sort(function (x, y) {
+    var dx = (x.scoreB === null || x.scoreA === null) ? -999 : x.scoreB - x.scoreA;
+    var dy = (y.scoreB === null || y.scoreA === null) ? -999 : y.scoreB - y.scoreA;
+    return dx - dy;
+  });
+  return { verdict: verdict, rateA: cmp.rateA, rateB: cmp.rateB, z: cmp.z,
+           significant: cmp.significant, devices: devices,
+           repeatsA: a.repeats.length, repeatsB: b.repeats.length,
+           topCauseA: a.causes.length && a.failures ? a.causes[0].key : "",
+           topCauseB: b.causes.length && b.failures ? b.causes[0].key : "" };
 }
 
 /* ===== 预置样例（构造数据，确定性生成） ===== */
@@ -494,6 +597,7 @@ function esc(s) {
 }
 function pct(x, digits) { return (x * 100).toFixed(digits === undefined ? 1 : digits) + "%"; }
 
+var savedShift = null;
 var inputEl = document.getElementById("input");
 var resultEl = document.getElementById("result");
 var scenarioBox = document.getElementById("scenarios");
@@ -545,6 +649,7 @@ function runDiagnose() {
     '<div class="big">首要结论：' + esc(top.name) + "（评分 " + top.score.toFixed(2) + "）</div>" +
     "<div>" + esc(top.evidence) + "</div>" +
     "<div>处置：" + esc(top.action) + "</div>" +
+    "<div>结论置信度：" + esc(d.confidence.label) + "（" + esc(d.confidence.reason) + "）</div>" +
     (uniformWarn ? "<div><strong>注意：失败在各设备间均匀分布，单设备评分已按均匀基线归零，不要只查一台。</strong></div>" : "") +
     "</div>";
 
@@ -607,7 +712,8 @@ function runDiagnose() {
   });
 
   /* 重复包裹 + EAN */
-  html += "<h3>重复失败包裹（≥" + CONFIG.repeatMinFailures + " 次，建议隔离复检）</h3>";
+  html += "<h3>重复失败包裹（≥" + CONFIG.repeatMinFailures + " 次，或 " +
+    CONFIG.repeatWindowSecs + " 秒内回流失败，建议隔离复检）</h3>";
   if (d.repeats.length) {
     html += "<ul class='tight'>";
     d.repeats.forEach(function (b) {
@@ -620,6 +726,15 @@ function runDiagnose() {
     html += "</ul>";
   } else html += '<p class="empty">无重复失败达到隔离阈值的包裹。</p>';
 
+  html += '<div class="row">' +
+    '<button class="ghost" id="dlCsv">下载隔离名单 CSV</button>' +
+    '<button class="ghost" id="saveShift">把当前结果存为上一班</button>' +
+    '<button class="ghost" id="cmpShift">与上一班对比</button>' +
+    '<span class="fmt" id="shiftNote">' +
+    (savedShift ? "已存上一班（" + savedShift.total + " 次扫描），换样例或粘贴新日志诊断后再对比。"
+                : "班次对比：先存一班，再诊断另一班点对比。") +
+    "</span></div><div id=\"compareOut\"></div>";
+
   html += "<h3>EAN-13 校验</h3><p>" +
     (d.invalidEanFailures
       ? "校验位无效条码导致的失败 <strong>" + d.invalidEanFailures + "</strong> 次（面单本身问题，非设备问题），" +
@@ -630,6 +745,41 @@ function runDiagnose() {
     "</p>";
 
   resultEl.innerHTML = html;
+  document.getElementById("dlCsv").addEventListener("click", function () {
+    var blob = new Blob([quarantineCsv(d)], { type: "text/csv;charset=utf-8" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "quarantine.csv";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  document.getElementById("saveShift").addEventListener("click", function () {
+    savedShift = d;
+    document.getElementById("shiftNote").textContent =
+      "已存上一班（" + d.total + " 次扫描），换样例或粘贴新日志诊断后再对比。";
+  });
+  document.getElementById("cmpShift").addEventListener("click", function () {
+    var out = document.getElementById("compareOut");
+    if (!savedShift) {
+      out.innerHTML = '<p class="empty">还没有上一班——先点「把当前结果存为上一班」。</p>';
+      return;
+    }
+    var c = compareShifts(savedShift, d);
+    var rows = c.devices.map(function (dev) {
+      if (dev.presentA && dev.presentB)
+        return "<tr><td>" + esc(dev.device) + "</td><td class='num'>" +
+          dev.scoreA.toFixed(1) + " → " + dev.scoreB.toFixed(1) +
+          "</td><td class='num'>" + pct(dev.rateA) + " → " + pct(dev.rateB) + "</td></tr>";
+      return "<tr><td>" + esc(dev.device) + "</td><td colspan='2'>" +
+        (dev.presentA ? "本班未出现——确认停机/下线还是日志缺失" : "本班新增") + "</td></tr>";
+    }).join("");
+    out.innerHTML = '<div class="verdict"><div class="big">班次对比结论：' + esc(c.verdict) + "</div>" +
+      "<div>失败率 " + pct(c.rateA) + " → " + pct(c.rateB) + "，z=" + c.z.toFixed(2) +
+      (c.significant ? "（显著）" : "（不显著，不把噪声报成趋势）") +
+      "；隔离名单 " + c.repeatsA + " 件 → " + c.repeatsB + " 件。</div></div>" +
+      (rows ? "<table><tr><th>设备</th><th class='num'>健康分（演示版）</th>" +
+        "<th class='num'>失败率</th></tr>" + rows + "</table>" : "");
+  });
 }
 function card(k, v, s) {
   return '<div class="card"><div class="k">' + esc(k) + '</div><div class="v">' +
