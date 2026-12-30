@@ -202,7 +202,14 @@ fn print_quarantine_csv(lines : Array[String]) -> Unit {
   // println adds its own newline, so drop the CSV's trailing one to
   // keep redirected output a clean file with no blank last line.
   let csv = @sortlog.render_quarantine_csv(diagnose_lines(lines))
-  println(csv[:csv.length() - 1].to_owned())
+  // Defensive: only strip a trailing newline when one is present,
+  // so an empty or newline-less CSV can never slice out of range.
+  let body = if csv.has_suffix("\n") {
+    csv[:csv.length() - 1].to_owned()
+  } else {
+    csv
+  }
+  println(body)
 }
 
 ///|
