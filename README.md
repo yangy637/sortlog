@@ -3,8 +3,8 @@
 [![CI](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml/badge.svg)](https://github.com/yangy637/sortlog/actions/workflows/stable_check.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![MoonBit](https://img.shields.io/badge/MoonBit-moonc%20%3E%3D%201.0.0--rc3-orange.svg)](https://www.moonbitlang.com)
-[![Tests](https://img.shields.io/badge/tests-85%20passing-brightgreen.svg)](#测试与-ci)
-[![Coverage](https://img.shields.io/badge/library%20coverage-95.2%25-brightgreen.svg)](#测试与-ci)
+[![Tests](https://img.shields.io/badge/tests-96%20passing-brightgreen.svg)](#测试与-ci)
+[![Coverage](https://img.shields.io/badge/library%20coverage-95.7%25-brightgreen.svg)](#测试与-ci)
 
 [English README](README.en.md) · [在线演示](https://yangy637.github.io/sortlog/web/) · [性能基准](docs/benchmarks.md)
 
@@ -54,6 +54,7 @@ moon run cmd/main -- examples/uniform_failure.log
 moon run cmd/main -- --json examples/label_problem.log
 moon run cmd/main -- --compare examples/healthy.log examples/uniform_failure.log
 moon run cmd/main -- --quarantine-csv examples/sample_shift.log > quarantine.csv
+moon run cmd/main -- --bench   # 一键性能基准：内置10万行确定性日志
 moon run cmd/main -- --help
 ```
 
@@ -105,7 +106,7 @@ moon test
 
 ```bash
 moon run cmd/main   # 内置样例：扫描头渐进脏污 + 重复失败包裹
-moon test           # 85 个测试
+moon test           # 96 个测试
 ```
 
 样例真实输出（本机实跑，未改动）：
@@ -115,6 +116,7 @@ moon test           # 85 个测试
 分拣扫码故障诊断
 总计: 485  失败: 71  失败率: 14.6%
 真实失败率95%置信区间: 11.8% ~ 18.1%
+结论置信度: 中（样本量485次扫描，Wilson区间宽6.3%，结论方向可信、精确数值仍有不确定性）
 校验位无效条码导致的失败: 2（面单本身问题，非设备问题）
 漂移检测: 严重 EWMA=22.0% CUSUM=1.41 基线=2.0% 峰值窗口失败率=27.5%
 CUSUM在第3个时间窗口越过阈值，疑似渐进退化或突发故障
@@ -231,6 +233,10 @@ ERR <错误码> <条码>                         旧格式：失败
 - **统计推断**：Wilson 区间估计真实失败率（小样本、近 0 率也可靠）；
   两设备/两班次失败率差异用合并两比例 z 检验，|z|>1.96 才算显著，
   避免小样本误报。
+- **结论置信度**（`diagnosis_confidence`）：根因评分是证据权重不是概率，
+  样本 <200 次或 Wilson 区间宽 >20 个百分点时文本/Markdown/JSON 导出
+  明确标「低置信、仅供参考」；<1000 次或宽 >10 个百分点为中；其余为高。
+  小样本不盲目给高分结论。
 - **趋势预测**：窗口失败率对窗口序号做最小二乘回归，报告斜率与 R²，
   预测达到 `alert_rate`（默认 10%）还需几个窗口；无上升趋势时
   明确返回不预测，不编造时间。
@@ -280,7 +286,7 @@ ERR <错误码> <条码>                         旧格式：失败
 `default_config`、`diagnose`、`new_stream_diagnoser`
 （`feed_event`/`feed_line`/`finish`/`tracked_barcodes`）、
 `render_diagnosis`、`render_window_chart`、
-`render_diagnosis_markdown`、`render_diagnosis_json`、`render_quarantine_csv`、`calibrate_baseline`、`render_calibration_record`、
+`render_diagnosis_markdown`、`render_diagnosis_json`、`render_quarantine_csv`、`diagnosis_confidence`、`calibrate_baseline`、`render_calibration_record`、
 `root_cause_label`、`root_cause_code`。
 
 ## 真实使用流程
@@ -299,17 +305,20 @@ moon fmt --check
 moon test
 ```
 
-85 个测试（黑盒 + 白盒，wasm/wasm-gc/js/native 四目标全过）覆盖：四种格式解析与数据质量、EAN-13、
+96 个测试（黑盒 + 白盒，wasm/wasm-gc/js/native 四目标全过）覆盖：四种格式解析与数据质量、EAN-13、
 重复包裹、窗口、漂移（渐进检出/稳定不误报）、Wilson/z 检验
 （小样本不显著）、趋势（上升预测/平坦不预测）、四类根因与
 均匀失败反例、负载均衡、设备下钻（漂移设备定位/无设备字段/流式一致）、
 流式与批量一致性、条码表淘汰上限、参数标定（健康班次标定/小样本与故障班次拒绝标定）、
 空/单事件/全成功/全失败/同时间戳/倒序/超长行边界、
-12000 事件大批量；另有 `edge_test.mbt` 29 个退化用例（三设备均匀/
+12000 事件大批量；另有 `edge_test.mbt` 35 个退化用例（三设备均匀/
 近均匀不误判、99/1 极端倾斜、重复包裹 2/3 次与 300s/301s 边界、
 EAN-13 边界、CSV/JSONL 畸形、窗口整分钟边界、Wilson n=0、配置极端）
-与 CLI 参数解析测试。行覆盖率（`moon coverage analyze`）：库代码
-714/744 = 96.0%（sortlog.mbt 92.2%、diagnose.mbt 96.4%）。GitHub Actions CI 在 push/PR 时跑
+、敌意输入渲染（控制字符/竖线/反引号不破 JSON 与 Markdown 表）、
+结论置信度标注、4000 行确定性畸形日志抗崩（计数守恒、流式=批量）
+与 CLI 参数解析测试。行覆盖率（`moon coverage analyze`，2026-12-30 实测）：库代码
+950/993 = 95.7%（diagnose.mbt 789/817、compare.mbt 90/99、sortlog.mbt 71/77；
+CLI 入口多为目标门控文件 IO，不计入库覆盖率）。GitHub Actions CI 在 push/PR 时跑
 `moon check --deny-warn`、`moon build`、格式检查与 `moon test`（含 `--release`）。
 
 ## 深入文档
