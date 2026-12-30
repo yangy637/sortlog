@@ -32,6 +32,10 @@ println(@sortlog.render_diagnosis(d))
 | `label_problem.log` | 面单批次：30 次失败全为校验位无效 EAN-13、设备间均匀 | 360 行，6 窗 | 面单评分 1.00 居首；三台一起漂移「严重」，靠根因而非漂移归因 |
 | `load_imbalance.log` | 负载倾斜：SCAN-01 占 71.4%，失败率健康 | 420 行，6 窗 | 过载判定触发分流建议，归一化熵 0.72、基尼 0.38 |
 
+`expected/sample_shift.html` 是 `sample_shift.log` 的离线 HTML
+报告预期文件，实跑生成：
+`moon run cmd/main -- --html examples/sample_shift.log > report.html`。
+
 构造方式：确定性生成（每窗事件数、失败分布固定，条码互不
 重复，label_problem 的坏条码为前 12 位合法数字、校验位
 故意写错一位），无随机成分，重复运行结果一致。
