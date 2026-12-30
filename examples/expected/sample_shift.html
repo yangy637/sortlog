@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>分拣扫码故障诊断报告</title>
+<style>
+:root{color-scheme:light dark}body{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;margin:2rem auto;max-width:880px;padding:0 1rem;line-height:1.55}h1{font-size:1.5rem}h2{font-size:1.15rem;margin-top:2rem}table{border-collapse:collapse;width:100%;margin:.5rem 0}th,td{border:1px solid #8886;padding:.4rem .6rem;text-align:left;vertical-align:top}th{background:#8882}.cards{display:flex;flex-wrap:wrap;gap:.75rem}.card{border:1px solid #8886;border-radius:.5rem;padding:.6rem .9rem;min-width:8.5rem}.card b{display:block;font-size:1.3rem}.empty{opacity:.75}.chart{width:100%;height:auto}.bar{fill:#d97706}.axis{stroke:#8888;stroke-width:1}.axis-label{fill:currentColor;font-size:11px;opacity:.75}footer{margin-top:2.5rem;opacity:.75;font-size:.9rem}
+</style>
+</head>
+<body>
+<h1>分拣扫码故障诊断报告</h1>
+<div class="cards"><div class="card">总扫描<b>12</b></div><div class="card">失败<b>8</b></div><div class="card">失败率<b>66.7%</b></div><div class="card">95%置信区间<b>39.1% ~ 86.2%</b></div><div class="card">结论置信度<b>低</b></div><div class="card">漂移等级<b>严重</b></div></div>
+<p>结论置信度：低（样本量12次扫描，Wilson区间宽47.1%，根因评分仅供参考、不要据此下定论）</p>
+<p>漂移检测：严重，EWMA 57.7%，CUSUM 2.55，基线 2.0%，峰值窗口失败率 100.0%；CUSUM 在第 0 个时间窗口越过阈值，疑似渐进退化或突发故障。</p>
+<p>趋势预测：拟合失败率已达到告警阈值（斜率 20.00 个百分点/窗口，R²=0.90）。</p>
+<h2>窗口失败率</h2>
+<svg viewBox="0 0 720 220" role="img" aria-label="窗口失败率柱状图" class="chart"><line x1="44" y1="196.00" x2="708" y2="196.00" class="axis"/><text x="40" y="20" text-anchor="end" class="axis-label">100.0%</text><text x="40" y="196.00" text-anchor="end" class="axis-label">0%</text><rect x="68.90" y="136.00" width="116.20" height="60.00" class="bar"><title>W0 33.3% (1/3)</title></rect><rect x="234.90" y="76.00" width="116.20" height="120.00" class="bar"><title>W1 66.7% (2/3)</title></rect><rect x="400.90" y="76.00" width="116.20" height="120.00" class="bar"><title>W2 66.7% (2/3)</title></rect><rect x="566.90" y="16.00" width="116.20" height="180.00" class="bar"><title>W3 100.0% (3/3)</title></rect><text x="44" y="214" class="axis-label">W0</text><text x="708" y="214" text-anchor="end" class="axis-label">W3</text></svg>
+<h2>根因假设（按证据评分排序）</h2>
+<table><thead><tr><th>排名</th><th>根因</th><th>评分</th><th>证据</th><th>处置</th></tr></thead><tbody><tr><td>1</td><td>系统性问题（全线排查）</td><td>0.52</td><td>整体失败率 66.7%，失败时间聚集度(最忙窗口占比) 37.5%，无单一主导原因(最高原因占比 50.0%)</td><td>全线排查：电源/网络/上游供件与多设备状态一起查</td></tr><tr><td>2</td><td>单设备故障（清洁/检修扫描头）</td><td>0.44</td><td>失败最集中的设备 SCAN-01 占全部失败 87.5%，扫描头类失败(E03+E04)占 50.0%，设备集中度HHI=0.78（归一化集中度 0.56，0=均匀分散）</td><td>清洁并检修 SCAN-01 扫描头，复测后再放行</td></tr><tr><td>3</td><td>面单批次问题（条码印刷/破损）</td><td>0.27</td><td>条码破损(E01)占失败 37.5%，其中校验位无效条码占失败 0.0%，失败在设备间分散度 43.8%</td><td>抽查该批面单印刷质量，问题包裹换面单后复检</td></tr><tr><td>4</td><td>上件姿态问题（摆正/上件培训）</td><td>0.11</td><td>姿态不正(E02)占失败 12.5%，失败在设备间分散度 43.8%</td><td>检查上件环节摆正与皮带姿态，必要时培训上件人员</td></tr></tbody></table>
+<h2>设备下钻（窗口级，按漂移证据排序）</h2>
+<table><thead><tr><th>设备</th><th>总计</th><th>失败</th><th>失败率</th><th>EWMA</th><th>CUSUM</th><th>等级</th><th>触发窗口</th></tr></thead><tbody><tr><td>SCAN-01</td><td>8</td><td>7</td><td>87.5%</td><td>71.3%</td><td>3.38</td><td>严重</td><td>0</td></tr><tr><td>SCAN-02</td><td>3</td><td>1</td><td>33.3%</td><td>30.7%</td><td>0.97</td><td>严重</td><td>3</td></tr><tr><td>SCAN-03</td><td>1</td><td>0</td><td>0.0%</td><td>1.4%</td><td>0.00</td><td>正常</td><td>-</td></tr></tbody></table>
+<h2>需隔离复检的重复失败包裹</h2>
+<table><thead><tr><th>条码</th><th>失败次数</th><th>总扫描</th><th>首末失败间隔（秒）</th></tr></thead><tbody><tr><td>6901234567892</td><td>3</td><td>4</td><td>120</td></tr></tbody></table>
+<h2>负载均衡</h2>
+<p>设备 3 台，归一化熵 0.75，基尼系数 0.39，最大负载 SCAN-01 占 66.7%。设备 SCAN-01 承担 66.7% 负载，超过均分1.5倍，建议向其他分拣口分流并检查该口排队。</p>
+<h2>处置清单</h2>
+<ol><li>全线排查：电源/网络/上游供件与多设备状态一起查</li><li>隔离复检名单中1件包裹，人工复检后再放行</li><li>漂移已触发：处理后观察后续窗口CUSUM是否回落，未回落继续升级</li><li>设备 SCAN-01 承担 66.7% 负载，超过均分1.5倍，建议向其他分拣口分流并检查该口排队</li></ol>
+<footer>由 sortlog 生成（离线单文件报告，无脚本、无外部资源）。根因评分是可解释的证据权重，不是概率或因果证明；阈值与基线应按现场日志标定。</footer>
+</body>
+</html>
+
